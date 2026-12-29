@@ -390,3 +390,241 @@ async fn mock_server_reads_segmented_content_length_body_and_rejects_truncated_b
     truncated.shutdown().await.unwrap();
     server.expect_no_request(Duration::from_millis(80)).await;
 }
+
+#[tokio::test]
+async fn post_403_crumb_then_403_refresh_fetches_fresh_crumb_and_preserves_form() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"),
+        ),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/buildWithParameters",
+            MockResponse::status("403 Forbidden", "missing crumb"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-1"}"#),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/buildWithParameters",
+            MockResponse::status("403 Forbidden", "stale session"),
+        )
+        .expect_header("Cookie", "session=1")
+        .expect_header("Jenkins-Crumb", "crumb-1"),
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=2; Path=/; HttpOnly"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"X-New-Crumb","crumb":"crumb-2"}"#),
+        )
+        .expect_header("Cookie", "session=2"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/buildWithParameters",
+            MockResponse::created("/queue/item/99/"),
+        )
+        .expect_header("Cookie", "session=2")
+        .expect_header("X-New-Crumb", "crumb-2"),
+    ])
+    .await;
+
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
+    let params = HashMap::from([(
+        "BRANCH".to_string(),
+        ParamInfo {
+            value: "main".to_string(),
+            r#type: ParamType::String,
+        },
+    )]);
+
+    let location = client
+        .trigger_build(&format!("{}/job/demo", server.url()), params)
+        .await
+        .unwrap();
+    assert_eq!(location, "/queue/item/99/");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[1].header("jenkins-crumb"), None);
+    assert_eq!(requests[6].header("jenkins-crumb"), None);
+    assert_eq!(requests[6].header("x-new-crumb"), Some("crumb-2"));
+    for idx in [1, 3, 6] {
+        assert_eq!(requests[idx].body, "BRANCH=main");
+    }
+}
+
+#[tokio::test]
+async fn post_403_crumb_refresh_without_new_crumb_retries_without_stale_crumb() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"),
+        ),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/build",
+            MockResponse::status("403 Forbidden", "missing crumb"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-1"}"#),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/build",
+            MockResponse::status("401 Unauthorized", "expired"),
+        )
+        .expect_header("Cookie", "session=1")
+        .expect_header("Jenkins-Crumb", "crumb-1"),
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=2; Path=/; HttpOnly"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::status("404 Not Found", "crumb issuer unavailable"),
+        )
+        .expect_header("Cookie", "session=2"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/build",
+            MockResponse::status("403 Forbidden", "still forbidden"),
+        )
+        .expect_header("Cookie", "session=2"),
+    ])
+    .await;
+
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
+
+    let err = client
+        .trigger_build(&format!("{}/job/demo", server.url()), HashMap::new())
+        .await
+        .expect_err("persistent 403 after refresh should fail");
+    assert!(err.to_string().contains("403"), "unexpected error: {err}");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 7);
+    assert_eq!(
+        requests[6].header("jenkins-crumb"),
+        None,
+        "post-refresh retry must not send stale crumb when fresh crumb is unavailable"
+    );
+}
+
+#[tokio::test]
+async fn post_403_crumb_refresh_propagates_invalid_crumb_json_without_retrying_post() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"),
+        ),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/build",
+            MockResponse::status("403 Forbidden", "missing crumb"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-1"}"#),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/build",
+            MockResponse::status("403 Forbidden", "stale session"),
+        )
+        .expect_header("Cookie", "session=1")
+        .expect_header("Jenkins-Crumb", "crumb-1"),
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=2; Path=/; HttpOnly"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new("GET", "/crumbIssuer/api/json", MockResponse::ok("not-json"))
+            .expect_header("Cookie", "session=2"),
+    ])
+    .await;
+
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
+
+    let err = client
+        .trigger_build(&format!("{}/job/demo", server.url()), HashMap::new())
+        .await
+        .expect_err("malformed crumb response should fail without blind POST retry");
+    assert!(!err.to_string().is_empty());
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 6);
+}
+
+#[tokio::test]
+async fn post_500_does_not_retry_or_refresh() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"),
+        ),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/build",
+            MockResponse::status("500 Internal Server Error", "boom"),
+        )
+        .expect_header("Cookie", "session=1"),
+    ])
+    .await;
+
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
+
+    let err = client
+        .trigger_build(&format!("{}/job/demo", server.url()), HashMap::new())
+        .await
+        .expect_err("HTTP 500 on POST should fail without retry");
+    assert!(err.to_string().contains("500"), "unexpected error: {err}");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+}
