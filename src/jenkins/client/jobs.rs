@@ -1,0 +1,163 @@
+use anyhow::{anyhow, Result};
+use reqwest::StatusCode;
+use std::collections::HashMap;
+
+use super::url::extract_queue_item_id;
+use super::{ActiveTarget, JenkinsClient};
+use crate::constants::{DEFAULT_PARAM_VALUE, JENKINS_AUTO_BUILD_TYPES, JENKINS_BUILDABLE_TYPES, JENKINS_FOLDER_TYPE};
+use crate::jenkins::{self, JenkinsJob, JenkinsJobParameter, JenkinsResponse, ParamInfo};
+use crate::utils::format_url;
+
+impl JenkinsClient {
+    /// Retrieves the list of projects from the Jenkins server.
+    ///
+    /// # Returns
+    ///
+    /// A `Result` containing a vector of `JenkinsJob` or an `anyhow::Error` if the request fails.
+    pub async fn get_projects(&self) -> Result<Vec<JenkinsJob>, anyhow::Error> {
+        let tree = Self::generate_tree_param(5);
+        let url = format_url(&format!("{}/api/json?tree={tree}&pretty=false", self.base_url));
+        let response = self.get_with_refresh(&url).await?;
+        let json_response: JenkinsResponse = response.json().await?;
+        // println!("get_projects: {:?}", json_response);
+        fn extract_jobs(jobs: Vec<JenkinsJob>, parent_path: Option<&str>) -> Vec<JenkinsJob> {
+            let mut result = Vec::new();
+            for mut job in jobs {
+                match job._class.as_str() {
+                    // Buildable job types
+                    job_type if JENKINS_BUILDABLE_TYPES.contains(&job_type) => {
+                        if let Some(path) = parent_path {
+                            job.name = format!("{}/{}", path, job.name);
+                        }
+                        result.push(job);
+                    }
+                    // Folder type - recursively traverse jobs
+                    JENKINS_FOLDER_TYPE => {
+                        if let Some(sub_jobs) = job.jobs {
+                            let folder_path = parent_path.map_or(job.name.clone(), |p| format!("{}/{}", p, job.name));
+                            result.extend(extract_jobs(sub_jobs, Some(&folder_path)));
+                        }
+                    }
+                    // Skip auto-build job types
+                    job_type if JENKINS_AUTO_BUILD_TYPES.contains(&job_type) => {}
+                    // Skip other unknown types
+                    _ => {}
+                }
+            }
+            result
+        }
+
+        Ok(extract_jobs(json_response.jobs, None))
+    }
+
+    /// Generate the tree parameter for the Jenkins API
+    fn generate_tree_param(depth: usize) -> String {
+        fn build_tree(depth: usize, fields: &str) -> String {
+            if depth == 0 {
+                format!("[{fields}]")
+            } else {
+                format!("[{fields},jobs{}]", build_tree(depth - 1, fields))
+            }
+        }
+        let fields = "name,displayName,url,_class";
+        format!("jobs{}", build_tree(depth, fields))
+    }
+
+    /// Get project info
+    pub async fn get_project(&self, job_url: &str) -> Result<JenkinsJob, Box<dyn std::error::Error>> {
+        let api_url = format_url(&format!("{}/api/json", job_url));
+        let response = self.get_with_refresh(&api_url).await?;
+        let project: JenkinsJob = response.json().await?;
+        Ok(project)
+    }
+
+    /// Retrieves the parameters of a specific job from the Jenkins server.
+    ///
+    /// # Arguments
+    ///
+    /// * `job_url` - The URL of the job. e.g. http://jenkins_url/job/job_name
+    ///
+    /// # Returns
+    ///
+    /// A `Result` containing a vector of `JenkinsJobParameter` or an `anyhow::Error` if the request fails.
+    pub async fn get_job_parameters(&mut self, job_url: &str) -> Result<Vec<JenkinsJobParameter>, anyhow::Error> {
+        self.job_url = Some(job_url.to_string());
+        // /api/json doesn't have trim information; get full configuration from /config.xml
+        // @zh /api/json 无 trim 信息; 从 /config.xml 获取完整配置
+        let url = format_url(&format!("{}/config.xml", job_url));
+        // println!("get_job: {}", url);
+        let response = self.get_with_refresh_raw(&url).await?;
+        let status = response.status();
+        if status.is_success() {
+            let xml_response = response.text().await?;
+            let parameters = jenkins::parse_job_parameters_from_xml(&xml_response);
+            return Ok(parameters);
+        }
+
+        if status == StatusCode::FORBIDDEN {
+            return self.fetch_job_parameters_from_api(job_url).await;
+        }
+
+        Err(self
+            .handle_response(Ok(response))
+            .await
+            .err()
+            .unwrap_or_else(|| anyhow!("Request failed")))
+    }
+
+    /// Fallback helper that reads parameter metadata via the Jenkins JSON API
+    /// when `/config.xml` is not accessible.
+    async fn fetch_job_parameters_from_api(&self, job_url: &str) -> Result<Vec<JenkinsJobParameter>, anyhow::Error> {
+        let tree = "property[_class,parameterDefinitions[name,description,defaultParameterValue[value],choices,trim,credentialType,required,projectName,filter,_class,type]]";
+        let api_url = format_url(&format!("{job_url}/api/json?tree={tree}"));
+        let response = self.get_with_refresh(&api_url).await?;
+        let json_response: serde_json::Value = response.json().await?;
+        // println!("json_response: {:?}", json_response);
+        let parameters = jenkins::parse_job_parameters_from_json(&json_response);
+        Ok(parameters)
+    }
+
+    /// Triggers a build for a specific job on the Jenkins server.
+    ///
+    /// # Arguments
+    /// * `job_url` - The URL of the job.
+    /// * `parameters` - The parameters to pass to the job.
+    ///
+    /// # Returns
+    /// A `Result` containing the queue_location or an `anyhow::Error` if the request fails.
+    pub async fn trigger_build(
+        &self,
+        job_url: &str,
+        parameters: HashMap<String, ParamInfo>,
+    ) -> Result<String, anyhow::Error> {
+        // Triggering with format!("{}/build?delay=0sec", job_url) doesn't use a queue
+        let params: HashMap<String, String> = parameters
+            .into_iter()
+            .filter(|(_, v)| v.value != DEFAULT_PARAM_VALUE)
+            .map(|(k, v)| (k, v.value))
+            .collect();
+
+        let url = format_url(&format!(
+            "{}/{}",
+            job_url,
+            if params.is_empty() {
+                "build"
+            } else {
+                "buildWithParameters"
+            }
+        ));
+
+        let response = self.post_with_crumb_retry(&url, Some(&params)).await?;
+        // queue URL, e.g. http://jenkins_url/queue/item/1/
+        let queue_location = response
+            .headers()
+            .get("Location")
+            .ok_or_else(|| anyhow!("Missing Location header"))?
+            .to_str()?
+            .to_string();
+        let queue_id = extract_queue_item_id(&queue_location, Some(&self.base_url))
+            .ok_or_else(|| anyhow!("Invalid queue Location header: {}", queue_location))?;
+        self.set_active_target(Some(ActiveTarget::Queue(queue_id)));
+        Ok(queue_location)
+    }
+}

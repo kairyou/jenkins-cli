@@ -63,6 +63,7 @@ pub struct CapturedRequest {
     pub path: String,
     pub request_line: String,
     pub headers: HashMap<String, String>,
+    pub body: String,
 }
 
 impl CapturedRequest {
@@ -76,6 +77,7 @@ pub struct IncomingRequest {
     pub path: String,
     pub request_line: String,
     pub headers: HashMap<String, String>,
+    pub body: String,
     response: oneshot::Sender<MockResponse>,
 }
 
@@ -116,20 +118,43 @@ pub fn parse_http_request_head(bytes: &[u8]) -> Option<CapturedRequest> {
         path,
         request_line,
         headers,
+        body: String::new(),
     })
+}
+
+fn parse_content_length(captured: &CapturedRequest) -> Option<usize> {
+    match captured.header("content-length") {
+        None => Some(0),
+        Some(raw) => raw.trim().parse::<usize>().ok(),
+    }
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Option<CapturedRequest> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 2048];
-    while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+    let header_end = loop {
+        if let Some(pos) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+            break pos;
+        }
+        let count = stream.read(&mut buffer).await.ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    };
+    let mut captured = parse_http_request_head(&bytes)?;
+    let body_len = parse_content_length(&captured)?;
+    let body_start = header_end + 4;
+    let total_len = body_start.checked_add(body_len)?;
+    while bytes.len() < total_len {
         let count = stream.read(&mut buffer).await.ok()?;
         if count == 0 {
             return None;
         }
         bytes.extend_from_slice(&buffer[..count]);
     }
-    parse_http_request_head(&bytes)
+    captured.body = String::from_utf8_lossy(&bytes[body_start..total_len]).into_owned();
+    Some(captured)
 }
 
 async fn write_http_response(stream: &mut TcpStream, response: &MockResponse) {
@@ -171,7 +196,7 @@ impl MockJenkinsServer {
                 };
                 let requests_tx = requests_tx.clone();
                 let conn = tokio::spawn(async move {
-                    let Some(captured) = read_http_request(&mut socket).await else {
+                    let Ok(Some(captured)) = timeout(DEFAULT_TIMEOUT, read_http_request(&mut socket)).await else {
                         return;
                     };
                     let (response_tx, response_rx) = oneshot::channel();
@@ -180,6 +205,7 @@ impl MockJenkinsServer {
                         path: captured.path,
                         request_line: captured.request_line,
                         headers: captured.headers,
+                        body: captured.body,
                         response: response_tx,
                     };
                     if requests_tx.send(incoming).await.is_err() {
@@ -318,7 +344,7 @@ impl ScriptedJenkinsServer {
                 let captured = timeout(DEFAULT_TIMEOUT, read_http_request(&mut socket))
                     .await
                     .expect("timed out reading mock Jenkins request")
-                    .expect("connection closed before HTTP headers were received");
+                    .expect("connection closed before complete HTTP request was received");
                 assert_eq!(captured.method, exchange.method);
                 exchange.path.assert_matches(&captured.path);
                 for (name, expected_value) in &exchange.expected_headers {
