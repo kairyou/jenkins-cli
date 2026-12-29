@@ -149,6 +149,10 @@ impl JenkinsClient {
         }
     }
 
+    pub(crate) fn set_cookie_persist_target(&mut self, target: Option<crate::config::CookiePersistTarget>) {
+        self.cookie_store.set_persist_target(target);
+    }
+
     /// Build branch picker options for GIT_BRANCH-like parameters.
     ///
     /// Order priority is:
