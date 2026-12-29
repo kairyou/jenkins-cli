@@ -484,13 +484,16 @@ impl JenkinsClient {
         }
     }
 
-    fn truncate_body(body: &str) -> String {
-        let limit = 1200;
-        if body.len() <= limit {
-            body.to_string()
-        } else {
-            format!("{}...[truncated]", &body[..limit])
+    pub(super) fn truncate_body(body: &str) -> String {
+        const MAX_BODY_BYTES: usize = 1200;
+        if body.len() <= MAX_BODY_BYTES {
+            return body.to_string();
         }
+        let mut end = MAX_BODY_BYTES;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...[truncated]", &body[..end])
     }
 
     fn get_json_path<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
