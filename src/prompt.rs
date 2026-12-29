@@ -4,6 +4,8 @@ use std::io::{self, ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+pub(crate) mod job_parameters;
+
 // Only one reader may change terminal modes or consume keyboard events at a time.
 static TERMINAL_INPUT: Mutex<()> = Mutex::new(());
 

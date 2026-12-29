@@ -20,7 +20,7 @@ use crate::{
         ClientConfig, Event,
     },
     models::JenkinsConfig,
-    prompt,
+    prompt::{self, job_parameters::prompt_job_parameters},
     update::{check_update, notify_if_update_available, precheck_update_status},
     utils::{clear_screen, current_timestamp, format_url, prepare_terminal_for_exit},
 };
@@ -185,14 +185,14 @@ async fn resolve_user_parameters(
                 }
                 PresetBuildAction::Edit => {
                     let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                    let Some(params) = JenkinsClient::prompt_job_parameters(parameter_definitions).await else {
+                    let Some(params) = prompt_job_parameters(parameter_definitions) else {
                         continue;
                     };
                     return ParameterResolution::Selected((params, None));
                 }
                 PresetBuildAction::EditAndUpdate => {
                     let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                    let Some(params) = JenkinsClient::prompt_job_parameters(parameter_definitions).await else {
+                    let Some(params) = prompt_job_parameters(parameter_definitions) else {
                         continue;
                     };
                     if let Some(result) =
@@ -203,7 +203,7 @@ async fn resolve_user_parameters(
                 }
                 PresetBuildAction::EditAndSaveAs => {
                     let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                    let Some(params) = JenkinsClient::prompt_job_parameters(parameter_definitions).await else {
+                    let Some(params) = prompt_job_parameters(parameter_definitions) else {
                         continue;
                     };
                     if let Some(result) =
@@ -213,7 +213,7 @@ async fn resolve_user_parameters(
                     }
                 }
                 PresetBuildAction::Refill => {
-                    let Some(params) = JenkinsClient::prompt_job_parameters(current_parameters.clone()).await else {
+                    let Some(params) = prompt_job_parameters(current_parameters.clone()) else {
                         continue;
                     };
                     let Some(post_action) = presets::select_after_edit_action().await else {
@@ -270,7 +270,7 @@ async fn resolve_user_parameters(
                     PresetBuildAction::Edit => {
                         let parameter_definitions =
                             History::apply_history_defaults(history_item, current_parameters.clone());
-                        let Some(params) = JenkinsClient::prompt_job_parameters(parameter_definitions).await else {
+                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
                             if has_action_menu {
                                 continue;
                             }
@@ -295,7 +295,7 @@ async fn resolve_user_parameters(
                     PresetBuildAction::EditAndSaveAs => {
                         let parameter_definitions =
                             History::apply_history_defaults(history_item, current_parameters.clone());
-                        let Some(params) = JenkinsClient::prompt_job_parameters(parameter_definitions).await else {
+                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
                             continue;
                         };
                         if let Some(result) =
@@ -313,8 +313,7 @@ async fn resolve_user_parameters(
                         }
                     }
                     PresetBuildAction::Refill => {
-                        let Some(params) = JenkinsClient::prompt_job_parameters(current_parameters.clone()).await
-                        else {
+                        let Some(params) = prompt_job_parameters(current_parameters.clone()) else {
                             continue;
                         };
                         let Some(post_action) = presets::select_after_edit_action().await else {
@@ -334,7 +333,7 @@ async fn resolve_user_parameters(
             }
         }
         ParameterSource::JenkinsDefault => {
-            let Some(params) = JenkinsClient::prompt_job_parameters(current_parameters).await else {
+            let Some(params) = prompt_job_parameters(current_parameters) else {
                 return ParameterResolution::Back;
             };
             let Some(post_action) = presets::select_after_edit_action().await else {

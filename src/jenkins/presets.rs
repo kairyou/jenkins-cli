@@ -11,7 +11,7 @@ use crate::config::DATA_DIR;
 use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
-use crate::prompt;
+use crate::prompt::{self, job_parameters::prompt_job_parameters};
 use crate::utils::{self, current_timestamp};
 
 pub const PRESETS_FILE: &str = "presets.toml";
@@ -558,7 +558,7 @@ pub async fn manage_presets(
             None => return,
             Some(PresetListSelection::Preset(preset)) => preset,
             Some(PresetListSelection::Create) => {
-                let _ = create_preset(store, identity, current_parameters).await;
+                let _ = create_preset(store, identity, current_parameters);
                 continue;
             }
             Some(PresetListSelection::Back) => return,
@@ -566,10 +566,7 @@ pub async fn manage_presets(
         while let Some(action) = select_preset_manage_action(&preset) {
             match action {
                 PresetManageAction::Edit => {
-                    if edit_preset(store, identity, &preset, current_parameters)
-                        .await
-                        .is_none()
-                    {
+                    if edit_preset(store, identity, &preset, current_parameters).is_none() {
                         continue;
                     }
                     break;
@@ -630,12 +627,12 @@ pub async fn manage_presets(
     }
 }
 
-async fn create_preset(
+fn create_preset(
     store: &mut PresetStore,
     identity: &JobPresetIdentity,
     current_parameters: &[JenkinsJobParameter],
 ) -> Option<()> {
-    let params = crate::jenkins::client::JenkinsClient::prompt_job_parameters(current_parameters.to_vec()).await?;
+    let params = prompt_job_parameters(current_parameters.to_vec())?;
     let name = prompt_unique_preset_name(store, identity)?;
     match store.upsert_preset(identity, &name, params) {
         Ok(()) => println!("{}", t!("parameter-preset-saved", "name" => name)),
@@ -644,7 +641,7 @@ async fn create_preset(
     Some(())
 }
 
-async fn edit_preset(
+fn edit_preset(
     store: &mut PresetStore,
     identity: &JobPresetIdentity,
     preset: &ParameterPreset,
@@ -654,7 +651,7 @@ async fn edit_preset(
     println!();
     print_params(&preset.params);
     let definitions = apply_preset_defaults(preset, current_parameters.to_vec());
-    let params = crate::jenkins::client::JenkinsClient::prompt_job_parameters(definitions).await?;
+    let params = prompt_job_parameters(definitions)?;
 
     match select_preset_edit_save_action()? {
         PresetEditSaveAction::Update => match store.upsert_preset(identity, &preset.name, params) {
