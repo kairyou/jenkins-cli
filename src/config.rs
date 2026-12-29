@@ -5,22 +5,139 @@ use dirs::home_dir;
 use once_cell::sync::Lazy;
 use serde_json::json;
 use serde_json::Value as JsonValue;
+use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use toml_edit::{value, DocumentMut};
+use url::Url;
 
 use crate::i18n::macros::t;
 use crate::i18n::I18n;
+use crate::jenkins::cookie::CookieStore;
 use crate::migrations::migrate_config_yaml_to_toml;
 use crate::models::{Config, GlobalConfig, JenkinsConfig};
 use crate::prompt;
 
-use crate::utils;
 use crate::utils::clear_screen;
 
 pub const CONFIG_FILE: &str = ".jenkins.toml";
 pub const DATA_DIR_NAME: &str = ".jenkins-cli";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CookiePersistTarget {
+    pub(crate) index: usize,
+    pub(crate) url: String,
+    pub(crate) name: String,
+    pub(crate) user: String,
+    /// Cookie keys allowed to be written back to this config entry, derived strictly
+    /// from the original config entry (never from CLI `-c` overrides).
+    pub(crate) allowed_keys: Option<HashSet<String>>,
+}
+
+impl CookiePersistTarget {
+    fn from_config_entry(index: usize, entry: &JenkinsConfig) -> Self {
+        let allowed_keys = entry
+            .cookie_refresh
+            .as_ref()
+            .filter(|refresh| !refresh.cookie_updates.is_empty())
+            .map(|refresh| refresh.cookie_updates.keys().cloned().collect())
+            .or_else(|| {
+                let keys = CookieStore::parse_cookie_keys(&entry.cookie);
+                (!keys.is_empty()).then_some(keys)
+            });
+
+        Self {
+            index,
+            url: entry.url.clone(),
+            name: entry.name.clone(),
+            user: entry.user.clone(),
+            allowed_keys,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ServiceUrlMatch {
+    /// Candidate matches the full Jenkins service/base URL before the first `/job/` segment.
+    ServiceBase,
+    /// Candidate URL matches the input URL exactly (same origin and normalized path segments).
+    Exact,
+}
+
+fn normalized_path_segments(url: &Url) -> Vec<&str> {
+    url.path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn is_job_path_segments(segments: &[&str]) -> bool {
+    !segments.is_empty()
+        && segments.len().is_multiple_of(2)
+        && segments
+            .chunks_exact(2)
+            .all(|pair| pair[0] == "job" && !pair[1].is_empty())
+}
+
+fn match_service_url(input_url: &str, candidate_url: &str) -> Option<ServiceUrlMatch> {
+    let (Ok(input), Ok(candidate)) = (Url::parse(input_url), Url::parse(candidate_url)) else {
+        // Never strip scheme/protocol when URL parsing fails; only allow exact raw match.
+        let input_trimmed = input_url.trim().trim_end_matches('/');
+        let cand_trimmed = candidate_url.trim().trim_end_matches('/');
+        if !input_trimmed.is_empty() && input_trimmed == cand_trimmed {
+            return Some(ServiceUrlMatch::Exact);
+        }
+        return None;
+    };
+
+    if input.scheme() != candidate.scheme()
+        || input.host_str() != candidate.host_str()
+        || input.port_or_known_default() != candidate.port_or_known_default()
+    {
+        return None;
+    }
+
+    if candidate.query().is_some() && input.query() != candidate.query() {
+        return None;
+    }
+
+    let input_segs = normalized_path_segments(&input);
+    let cand_segs = normalized_path_segments(&candidate);
+
+    if input_segs == cand_segs {
+        return Some(ServiceUrlMatch::Exact);
+    }
+
+    if let Some(first_job_pos) = input_segs.iter().position(|&segment| segment == "job") {
+        let service_segs = &input_segs[..first_job_pos];
+        let job_segs = &input_segs[first_job_pos..];
+        if cand_segs == service_segs && is_job_path_segments(job_segs) {
+            return Some(ServiceUrlMatch::ServiceBase);
+        }
+    }
+
+    None
+}
+
+fn urls_match_exact(a: &str, b: &str) -> bool {
+    match_service_url(a, b) == Some(ServiceUrlMatch::Exact)
+}
+
+fn find_matching_service<'a>(services: &'a [JenkinsConfig], input_url: &str) -> Option<(usize, &'a JenkinsConfig)> {
+    let mut best: Option<(ServiceUrlMatch, usize, &'a JenkinsConfig)> = None;
+    for (index, service) in services.iter().enumerate() {
+        if service.url.trim().is_empty() {
+            continue;
+        }
+        let Some(rank) = match_service_url(input_url, &service.url) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
+            best = Some((rank, index, service));
+        }
+    }
+    best.map(|(_, index, service)| (index, service))
+}
 
 pub static CONFIG: Lazy<Mutex<Config>> = Lazy::new(|| {
     Mutex::new(Config {
@@ -42,6 +159,13 @@ pub static DATA_DIR: Lazy<PathBuf> = Lazy::new(|| {
 });
 
 pub async fn initialize_config(matches: &clap::ArgMatches) -> Result<(GlobalConfig, bool)> {
+    let (global_config, service_step_enabled, _) = initialize_config_with_target(matches).await?;
+    Ok((global_config, service_step_enabled))
+}
+
+pub(crate) async fn initialize_config_with_target(
+    matches: &clap::ArgMatches,
+) -> Result<(GlobalConfig, bool, Option<CookiePersistTarget>)> {
     let _ = DATA_DIR.as_path(); // auto create data dir
 
     let file_config = load_config().expect(&t!("load-config-failed"));
@@ -90,64 +214,70 @@ pub async fn initialize_config(matches: &clap::ArgMatches) -> Result<(GlobalConf
         std::process::exit(1);
     }
 
-    let need_select = {
+    let (need_select, mut persist_target) = {
         let mut config = CONFIG.lock().await;
         config.global = Some(global_config.clone());
         config.services = jenkins_configs.clone();
 
         match url_arg {
             Some(url) => {
-                config.jenkins = Some(if config.services.is_empty() {
-                    cli_config.clone()
+                let (resolved_config, persist_target) = if config.services.is_empty() {
+                    (cli_config.clone(), None)
                 } else {
-                    let input_url = utils::simplify_url(url);
-                    let matched_config = config
-                        .services
-                        .iter()
-                        .find(|s| input_url == utils::simplify_url(&s.url))
-                        .cloned();
-                    match matched_config {
-                        Some(matched) => JenkinsConfig {
-                            user: if cli_config.user.is_empty() {
-                                matched.user
-                            } else {
-                                cli_config.user
-                            },
-                            token: if cli_config.token.is_empty() {
-                                matched.token
-                            } else {
-                                cli_config.token
-                            },
-                            cookie: if cli_config.cookie.is_empty() {
-                                matched.cookie
-                            } else {
-                                cli_config.cookie
-                            },
-                            ..matched
-                        },
-                        None => cli_config,
+                    match find_matching_service(&config.services, url) {
+                        Some((matched_index, matched)) => {
+                            let matched = matched.clone();
+                            let target = CookiePersistTarget::from_config_entry(matched_index, &matched);
+                            let merged = JenkinsConfig {
+                                url: cli_config.url.clone(),
+                                user: if cli_config.user.is_empty() {
+                                    matched.user
+                                } else {
+                                    cli_config.user
+                                },
+                                token: if cli_config.token.is_empty() {
+                                    matched.token
+                                } else {
+                                    cli_config.token
+                                },
+                                cookie: if cli_config.cookie.is_empty() {
+                                    matched.cookie
+                                } else {
+                                    cli_config.cookie
+                                },
+                                ..matched
+                            };
+                            (merged, Some(target))
+                        }
+                        None => (cli_config, None),
                     }
-                });
-                false
+                };
+                config.jenkins = Some(resolved_config);
+                (false, persist_target)
             }
-            None => !config.services.is_empty(),
+            None => (!config.services.is_empty(), None),
         }
     };
 
     if need_select {
-        select_jenkins_service().await?;
+        persist_target = select_jenkins_service_with_target().await?;
     }
 
     let service_step_enabled = url_arg.is_none() && !jenkins_configs.is_empty() && jenkins_configs.len() > 1;
-    Ok((global_config, service_step_enabled))
+    Ok((global_config, service_step_enabled, persist_target))
 }
 
 pub async fn select_jenkins_service() -> Result<()> {
+    let _ = select_jenkins_service_with_target().await?;
+    Ok(())
+}
+
+pub(crate) async fn select_jenkins_service_with_target() -> Result<Option<CookiePersistTarget>> {
     let mut config = CONFIG.lock().await;
     let global_enable_history = config.global.as_ref().unwrap().enable_history.unwrap_or(true);
     let services = config.services.clone();
 
-    let selected_config = if services.len() > 1 {
+    let (selected_index, selected_config) = if services.len() > 1 {
         let service_names: Vec<String> = services.iter().map(|c| c.name.clone()).collect();
         let selection =
             prompt::handle_selection_opt(prompt::with_prompt_kind(prompt::PromptKind::FuzzySelectVim, || {
@@ -160,7 +290,7 @@ pub async fn select_jenkins_service() -> Result<()> {
             }));
 
         match selection {
-            Some(idx) => services[idx].clone(),
+            Some(idx) => (idx, services[idx].clone()),
             None => {
                 // Ctrl+C pressed at service selection - exit program
                 clear_screen();
@@ -169,8 +299,10 @@ pub async fn select_jenkins_service() -> Result<()> {
             }
         }
     } else {
-        services[0].clone()
+        (0, services[0].clone())
     };
+
+    let persist_target = CookiePersistTarget::from_config_entry(selected_index, &selected_config);
 
     let enable_history = selected_config.enable_history.unwrap_or(global_enable_history);
     config.jenkins = Some(JenkinsConfig {
@@ -178,7 +310,7 @@ pub async fn select_jenkins_service() -> Result<()> {
         ..selected_config
     });
 
-    Ok(())
+    Ok(Some(persist_target))
 }
 
 /// Persist cookie for matched Jenkins service in config file.
@@ -186,6 +318,87 @@ pub async fn select_jenkins_service() -> Result<()> {
 pub fn persist_cookie_for_url(url: &str, cookie: &str) -> Result<bool> {
     let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
     let config_path = home_dir.join(CONFIG_FILE);
+    persist_cookie_by_url_in_file(&config_path, url, cookie)
+}
+
+/// Merge allowed cookie updates into the exact config entry selected or matched by the CLI.
+pub(crate) fn persist_cookie_updates_for_target(
+    target: &CookiePersistTarget,
+    allowed_updates: &[(String, String)],
+) -> Result<bool> {
+    let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
+    let config_path = home_dir.join(CONFIG_FILE);
+    persist_cookie_updates_in_file(&config_path, target, allowed_updates)
+}
+
+fn table_matches_target_identity(table: &toml_edit::Table, target: &CookiePersistTarget) -> bool {
+    let table_url = table.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let table_name = table.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let table_user = table.get("user").and_then(|v| v.as_str()).unwrap_or("");
+    urls_match_exact(table_url, &target.url) && table_name == target.name && table_user == target.user
+}
+
+fn persist_cookie_updates_in_file(
+    config_path: &Path,
+    target: &CookiePersistTarget,
+    allowed_updates: &[(String, String)],
+) -> Result<bool> {
+    if allowed_updates.is_empty() || !config_path.exists() {
+        return Ok(false);
+    }
+    if crate::utils::debug_enabled() {
+        crate::utils::debug_line(&format!(
+            "[debug] persist_cookie_updates: path={}, index={}",
+            config_path.display(),
+            target.index
+        ));
+    }
+
+    let content = fs::read_to_string(config_path)?;
+    let mut doc = match content.parse::<DocumentMut>() {
+        Ok(doc) => doc,
+        Err(_) => return Ok(false),
+    };
+
+    let Some(jenkins) = doc["jenkins"].as_array_of_tables_mut() else {
+        return Ok(false);
+    };
+    let Some(table) = jenkins.get_mut(target.index) else {
+        return Ok(false);
+    };
+    if !table_matches_target_identity(table, target) {
+        if crate::utils::debug_enabled() {
+            crate::utils::debug_line(&format!(
+                "[debug] persist_cookie_updates: entry at index={} no longer matches source identity; skipping",
+                target.index
+            ));
+        }
+        return Ok(false);
+    }
+
+    let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
+    let existing_map = CookieStore::parse_cookie_map(existing);
+    let mut updated_map = existing_map.clone();
+    for (key, val) in allowed_updates {
+        updated_map.insert(key.clone(), val.clone());
+    }
+    if updated_map == existing_map {
+        return Ok(true);
+    }
+
+    let merged = CookieStore::cookie_map_to_string(updated_map);
+    table["cookie"] = value(merged);
+    fs::write(config_path, doc.to_string())?;
+    if crate::utils::debug_enabled() {
+        crate::utils::debug_line(&format!(
+            "[debug] persist_cookie_updates: wrote allowed cookie updates for index={}",
+            target.index
+        ));
+    }
+    Ok(true)
+}
+
+fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &str) -> Result<bool> {
     if !config_path.exists() {
         return Ok(false);
     }
@@ -193,44 +406,35 @@ pub fn persist_cookie_for_url(url: &str, cookie: &str) -> Result<bool> {
         crate::utils::debug_line(&format!(
             "[debug] persist_cookie_for_url: path={}, url={}",
             config_path.display(),
-            url
+            target_url
         ));
     }
 
-    let content = fs::read_to_string(&config_path).expect(&t!("read-config-file-failed"));
+    let content = fs::read_to_string(config_path)?;
     let mut doc = match content.parse::<DocumentMut>() {
         Ok(doc) => doc,
         Err(_) => return Ok(false),
     };
 
-    let target_url = utils::simplify_url(url);
     let mut updated = false;
     if let Some(jenkins) = doc["jenkins"].as_array_of_tables_mut() {
-        for table in jenkins.iter_mut() {
-            let table_url = table.get("url").and_then(|v| v.as_str()).map(utils::simplify_url);
-            if table_url.as_deref() == Some(&target_url) {
-                if crate::utils::debug_enabled() {
-                    crate::utils::debug_line(&format!("[debug] persist_cookie_for_url: matched {}", target_url));
-                }
-                let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
-                if existing == cookie {
-                    return Ok(true);
-                }
-                table["cookie"] = value(cookie);
-                updated = true;
-                break;
+        if let Some(table) = jenkins.iter_mut().find(|table| {
+            table
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|table_url| urls_match_exact(table_url, target_url))
+        }) {
+            let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
+            if existing == cookie {
+                return Ok(true);
             }
+            table["cookie"] = value(cookie);
+            updated = true;
         }
     }
 
     if updated {
-        fs::write(&config_path, doc.to_string()).expect(&t!("write-default-config-failed"));
-        if crate::utils::debug_enabled() {
-            crate::utils::debug_line(&format!(
-                "[debug] persist_cookie_for_url: wrote cookie for {}",
-                target_url
-            ));
-        }
+        fs::write(config_path, doc.to_string())?;
         return Ok(true);
     }
 
@@ -288,3 +492,6 @@ token = ""
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

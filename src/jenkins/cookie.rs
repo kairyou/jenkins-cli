@@ -2,6 +2,15 @@ use std::collections::{HashMap, HashSet};
 
 use reqwest::header::SET_COOKIE;
 
+enum PersistTarget {
+    /// Default for direct library callers: match config entry by the passed `base_url`.
+    ByBaseUrl,
+    /// Persist to the specific config entry matched or selected by the CLI.
+    ConfigEntry(crate::config::CookiePersistTarget),
+    /// CLI matched no config entry; keep cookie updates in memory only.
+    Disabled,
+}
+
 /// Cookie handling with in-memory updates + optional persistence of configured keys.
 pub struct CookieStore {
     // Current in-memory cookie header (may include transient keys like JSESSIONID).
@@ -10,6 +19,8 @@ pub struct CookieStore {
     persist_keys: Option<HashSet<String>>,
     // Last persisted cookie for configured keys (normalized key-value string), used to avoid repeated writes.
     persisted: std::sync::Mutex<Option<String>>,
+    // Target config entry for cookie persistence.
+    persist_target: PersistTarget,
 }
 
 impl CookieStore {
@@ -41,7 +52,16 @@ impl CookieStore {
             current: std::sync::Mutex::new(cookie_value),
             persist_keys,
             persisted: std::sync::Mutex::new(persisted),
+            persist_target: PersistTarget::ByBaseUrl,
         }
+    }
+
+    pub(crate) fn set_persist_target(&mut self, target: Option<crate::config::CookiePersistTarget>) {
+        self.persist_target = match target {
+            Some(entry) => PersistTarget::ConfigEntry(entry),
+            None => PersistTarget::Disabled,
+        };
+        *self.persisted.lock().unwrap() = None;
     }
 
     pub fn header_value(&self) -> Option<String> {
@@ -83,8 +103,13 @@ impl CookieStore {
         Some((name.to_string(), value.to_string()))
     }
 
+    /// Parse "a=b; c=d" into key set. Ignores invalid entries.
+    pub(crate) fn parse_cookie_keys(cookie: &str) -> HashSet<String> {
+        Self::parse_cookie_map(cookie).into_keys().collect()
+    }
+
     /// Parse "a=b; c=d" into a map. Ignores invalid entries.
-    fn parse_cookie_map(cookie: &str) -> HashMap<String, String> {
+    pub(crate) fn parse_cookie_map(cookie: &str) -> HashMap<String, String> {
         let mut map = HashMap::new();
         for part in cookie.split(';') {
             let part = part.trim();
@@ -115,10 +140,10 @@ impl CookieStore {
         Self::cookie_map_to_string(keep)
     }
 
-    fn merge_cookies(existing: &str, updates: Vec<(String, String)>) -> String {
+    fn merge_cookies(existing: &str, updates: &[(String, String)]) -> String {
         let mut map: HashMap<String, String> = Self::parse_cookie_map(existing);
         for (name, value) in updates {
-            map.insert(name, value);
+            map.insert(name.clone(), value.clone());
         }
         Self::cookie_map_to_string(map)
     }
@@ -136,7 +161,7 @@ impl CookieStore {
         let merged = {
             let mut current_guard = self.current.lock().unwrap();
             let existing = current_guard.clone().unwrap_or_default();
-            let merged = Self::merge_cookies(&existing, updates);
+            let merged = Self::merge_cookies(&existing, &updates);
             if !merged.is_empty() {
                 *current_guard = Some(merged.clone());
             }
@@ -146,38 +171,66 @@ impl CookieStore {
         if merged.is_empty() {
             return;
         }
-        // Avoid noisy debug logs for full cookie values.
 
-        // Persist only configured keys (e.g. jwt_token), avoid transient keys like JSESSIONID.
-        let persist_keys = match self.persist_keys.as_ref() {
-            Some(keys) if !keys.is_empty() => keys,
-            _ => return,
-        };
-        let subset = Self::filter_cookie_string(&merged, persist_keys);
-        if subset.is_empty() {
-            return;
-        }
-        let mut persisted_guard = self.persisted.lock().unwrap();
-        let previous = persisted_guard.clone();
-        if persisted_guard.as_deref() == Some(subset.as_str()) {
-            return;
-        }
-        // Only write to config when the persisted subset actually changes.
-        let persisted_result = crate::config::persist_cookie_for_url(base_url, &subset).unwrap_or(false);
-        if persisted_result {
-            *persisted_guard = Some(subset);
-        }
-        if crate::utils::debug_enabled() {
-            if persisted_result {
-                crate::utils::debug_line(&format!("[debug] cookie: persisted (previous={:?})", previous));
-            } else {
-                crate::utils::debug_line("[debug] cookie: persist skipped");
+        match &self.persist_target {
+            PersistTarget::Disabled => {}
+            PersistTarget::ConfigEntry(target) => {
+                let Some(allowed_keys) = target.allowed_keys.as_ref().filter(|keys| !keys.is_empty()) else {
+                    return;
+                };
+                let allowed_updates: Vec<(String, String)> = updates
+                    .into_iter()
+                    .filter(|(key, _)| allowed_keys.contains(key))
+                    .collect();
+                if allowed_updates.is_empty() {
+                    return;
+                }
+                // Serialize config read-modify-write on this store without caching in-memory
+                // CLI override values; `persist_cookie_updates_for_target` skips no-op writes
+                // by comparing directly against the file's persisted cookie map.
+                let _persist_guard = self.persisted.lock().unwrap();
+                let persisted_result =
+                    crate::config::persist_cookie_updates_for_target(target, &allowed_updates).unwrap_or(false);
+                if crate::utils::debug_enabled() {
+                    if persisted_result {
+                        crate::utils::debug_line("[debug] cookie: persisted allowed updates to config entry");
+                    } else {
+                        crate::utils::debug_line("[debug] cookie: persist skipped");
+                    }
+                }
+            }
+            PersistTarget::ByBaseUrl => {
+                // Persist only configured keys (e.g. jwt_token), avoid transient keys like JSESSIONID.
+                let persist_keys = match self.persist_keys.as_ref() {
+                    Some(keys) if !keys.is_empty() => keys,
+                    _ => return,
+                };
+                let subset = Self::filter_cookie_string(&merged, persist_keys);
+                if subset.is_empty() {
+                    return;
+                }
+                let mut persisted_guard = self.persisted.lock().unwrap();
+                if persisted_guard.as_deref() == Some(subset.as_str()) {
+                    return;
+                }
+                // Only write to config when the persisted subset actually changes.
+                let persisted_result = crate::config::persist_cookie_for_url(base_url, &subset).unwrap_or(false);
+                if persisted_result {
+                    *persisted_guard = Some(subset);
+                }
+                if crate::utils::debug_enabled() {
+                    if persisted_result {
+                        crate::utils::debug_line("[debug] cookie: persisted");
+                    } else {
+                        crate::utils::debug_line("[debug] cookie: persist skipped");
+                    }
+                }
             }
         }
     }
 
     // Stable serialization (sort keys) for comparisons and config writes.
-    fn cookie_map_to_string(map: HashMap<String, String>) -> String {
+    pub(crate) fn cookie_map_to_string(map: HashMap<String, String>) -> String {
         let mut items: Vec<(String, String)> = map.into_iter().collect();
         items.sort_by(|a, b| a.0.cmp(&b.0));
         items

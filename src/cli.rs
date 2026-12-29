@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 // use crate::i18n::I18n;
 use crate::i18n::macros::t;
 use crate::{
-    config::{self, initialize_config, CONFIG},
+    config::{self, CookiePersistTarget, CONFIG},
     env_checks::check_unsupported_terminal,
     flow::{handle_back_and_route, RouteAction, StepTracker},
     interrupts::{handle_ctrl_c, spawn_ctrl_c_key_listener, CtrlCPhase, CTRL_C},
@@ -75,7 +75,8 @@ pub async fn run() {
     precheck_update_status();
     notify_if_update_available(); // before loading config
 
-    let (global_config, service_step_enabled) = initialize_config(&matches).await.unwrap();
+    let (global_config, service_step_enabled, mut cookie_persist_target) =
+        config::initialize_config_with_target(&matches).await.unwrap();
     let should_check_update = global_config.check_update.unwrap_or(true);
 
     clear_screen();
@@ -100,11 +101,20 @@ pub async fn run() {
     let preset_arg = matches.get_one::<String>("preset").cloned();
 
     loop {
-        if menu(service_step_enabled, preset_arg.as_deref()).await {
+        if menu(
+            service_step_enabled,
+            preset_arg.as_deref(),
+            cookie_persist_target.clone(),
+        )
+        .await
+        {
             clear_screen();
-            if let Err(e) = config::select_jenkins_service().await {
-                eprintln!("Failed to select service: {}", e);
-                std::process::exit(1);
+            match config::select_jenkins_service_with_target().await {
+                Ok(target) => cookie_persist_target = target,
+                Err(e) => {
+                    eprintln!("Failed to select service: {}", e);
+                    std::process::exit(1);
+                }
             }
             continue;
         }
@@ -395,7 +405,11 @@ fn handle_preset_save_action(
 }
 
 /// Main menu
-async fn menu(service_step_enabled: bool, preset_arg: Option<&str>) -> bool {
+async fn menu(
+    service_step_enabled: bool,
+    preset_arg: Option<&str>,
+    cookie_persist_target: Option<CookiePersistTarget>,
+) -> bool {
     let config = CONFIG.lock().await;
     // println!("runtime_config:\n{:?}\n{:?}", config.global, config.jenkins);
 
@@ -441,7 +455,7 @@ async fn menu(service_step_enabled: bool, preset_arg: Option<&str>) -> bool {
         follow_downstream: g.follow_downstream.unwrap_or(false),
     });
 
-    let client = std::sync::Arc::new(tokio::sync::RwLock::new(JenkinsClient::new(
+    let mut client = JenkinsClient::new(
         &base_url,
         auth.as_deref(),
         if jenkins_config.cookie.is_empty() {
@@ -451,7 +465,9 @@ async fn menu(service_step_enabled: bool, preset_arg: Option<&str>) -> bool {
         },
         jenkins_config.cookie_refresh.clone(),
         client_config,
-    )));
+    );
+    client.set_cookie_persist_target(cookie_persist_target);
+    let client = std::sync::Arc::new(tokio::sync::RwLock::new(client));
     // println!("config.url: {}", config.url); // client.read().await.base_url
     let mut history = History::new().unwrap();
     let mut presets = PresetStore::new().unwrap();
