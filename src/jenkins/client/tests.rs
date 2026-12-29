@@ -30,7 +30,7 @@ fn build_matches_upstream_by_number_and_url() {
         ]
     });
 
-    assert!(build_matches_upstream(&build, &upstream));
+    assert!(build_matches_upstream(&build, &upstream, "/"));
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn build_does_not_match_different_upstream() {
         ]
     });
 
-    assert!(!build_matches_upstream(&build, &upstream));
+    assert!(!build_matches_upstream(&build, &upstream, "/"));
 }
 
 #[test]
@@ -640,4 +640,159 @@ async fn cookie_refresh_non_json_multibyte_error_body_returns_err_without_panick
 
     let requests = server.finish().await;
     assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn context_path_upstream_matching_respects_prefix_boundaries_folders_and_encoding() {
+    use super::JenkinsClient;
+
+    let client = JenkinsClient::new("https://ci.example.org/jenkins", None, None, None, None);
+    let base_path = client.configured_base_path();
+    assert_eq!(base_path, "/jenkins/");
+
+    // Configured /jenkins context path + reverse proxy reporting a different internal prefix.
+    let top_identity = BuildIdentity {
+        number: 11,
+        upstream_url: client.upstream_job_path_from_build(
+            "https://ci.example.org/jenkins/job/top/11/",
+            Some("http://internal:8080/internal-ci/job/top/11/"),
+            11,
+        ),
+    };
+    assert_eq!(top_identity.upstream_url, "job/top");
+
+    for matching_cause in [
+        "job/top/",
+        "job/top",
+        "/job/top/",
+        "/jenkins/job/top/",
+        "jenkins/job/top/",
+        "https://ci.example.org/jenkins/job/top/",
+        "http://internal:8080/job/top/",
+        "/jenkins/view/Release/job/top/",
+    ] {
+        let build = json!({
+            "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": matching_cause}]}]
+        });
+        assert!(
+            build_matches_upstream(&build, &top_identity, &base_path),
+            "expected cause '{matching_cause}' to match job/top"
+        );
+    }
+
+    // Must not mis-strip similar prefix (/jenkins2) or a folder literally named `jenkins`,
+    // and must not match wrong job path or wrong build number.
+    for non_matching in [
+        (11, "/jenkins2/job/top/"),
+        (11, "job/jenkins/job/top/"),
+        (11, "/jenkins/job/jenkins/job/top/"),
+        (11, "job/other/job/top/"),
+        (12, "job/top/"),
+    ] {
+        let build = json!({
+            "actions": [{"causes": [{"upstreamBuild": non_matching.0, "upstreamUrl": non_matching.1}]}]
+        });
+        assert!(
+            !build_matches_upstream(&build, &top_identity, &base_path),
+            "expected cause {:?} NOT to match job/top #11",
+            non_matching
+        );
+    }
+
+    // Folder named `jenkins` under `/jenkins` keeps `job/jenkins/job/top` intact.
+    let folder_named_jenkins =
+        client.upstream_job_path_from_build("https://ci.example.org/jenkins/job/jenkins/job/top/11/", None, 11);
+    assert_eq!(folder_named_jenkins, "job/jenkins/job/top");
+
+    // Context path `/job/team` colliding with a relative folder path `job/team/job/top`:
+    // forward and reverse must remain strictly distinct (never strip relative `job/...` or re-strip identity).
+    let job_team_client = JenkinsClient::new("https://ci.example.org/job/team", None, None, None, None);
+    let job_team_base = job_team_client.configured_base_path();
+    assert_eq!(job_team_base, "/job/team/");
+
+    let top_under_job_team = BuildIdentity {
+        number: 11,
+        upstream_url: job_team_client.upstream_job_path_from_build(
+            "https://ci.example.org/job/team/job/top/11/",
+            None,
+            11,
+        ),
+    };
+    assert_eq!(top_under_job_team.upstream_url, "job/top");
+
+    let folder_under_job_team = BuildIdentity {
+        number: 11,
+        upstream_url: job_team_client.upstream_job_path_from_build(
+            "https://ci.example.org/job/team/job/team/job/top/11/",
+            None,
+            11,
+        ),
+    };
+    assert_eq!(folder_under_job_team.upstream_url, "job/team/job/top");
+
+    let build_from_top = json!({"actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/top/"}]}]});
+    let build_from_folder =
+        json!({"actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/team/job/top/"}]}]});
+    assert!(build_matches_upstream(
+        &build_from_top,
+        &top_under_job_team,
+        &job_team_base
+    ));
+    assert!(!build_matches_upstream(
+        &build_from_folder,
+        &top_under_job_team,
+        &job_team_base
+    ));
+    assert!(build_matches_upstream(
+        &build_from_folder,
+        &folder_under_job_team,
+        &job_team_base
+    ));
+    assert!(!build_matches_upstream(
+        &build_from_top,
+        &folder_under_job_team,
+        &job_team_base
+    ));
+
+    // View URL alias strips only structural `view/<name>`, never a folder literally named `view`.
+    assert_eq!(
+        client.upstream_job_path_from_build("https://ci.example.org/jenkins/view/Release/job/top/11/", None, 11),
+        "job/top"
+    );
+    assert_eq!(
+        client.upstream_job_path_from_build("https://ci.example.org/jenkins/job/view/job/top/11/", None, 11),
+        "job/view/job/top"
+    );
+
+    // Non-canonical polled alias falls back to canonical server-reported build URL.
+    assert_eq!(
+        client.upstream_job_path_from_build(
+            "https://ci.example.org/jenkins/alias-link/11",
+            Some("https://ci.example.org/jenkins/job/canonical/11/"),
+            11,
+        ),
+        "job/canonical"
+    );
+
+    // Encoded nested job path is preserved without double encoding.
+    let encoded_identity = BuildIdentity {
+        number: 11,
+        upstream_url: client.upstream_job_path_from_build(
+            "https://ci.example.org/jenkins/job/team%20a/job/%E5%8F%91%E5%B8%83/11",
+            None,
+            11,
+        ),
+    };
+    assert_eq!(encoded_identity.upstream_url, "job/team%20a/job/%E5%8F%91%E5%B8%83");
+    let encoded_build = json!({
+        "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/team%20a/job/%E5%8F%91%E5%B8%83/"}]}]
+    });
+    assert!(build_matches_upstream(&encoded_build, &encoded_identity, &base_path));
+
+    // Root deployment (`/`) continues working as before.
+    let root_client = JenkinsClient::new("https://ci.example.org", None, None, None, None);
+    assert_eq!(
+        root_client.upstream_job_path_from_build("https://ci.example.org/job/folder/job/top/7/", None, 7),
+        "job/folder/job/top"
+    );
 }

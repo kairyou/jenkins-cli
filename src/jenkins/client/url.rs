@@ -53,14 +53,40 @@ impl JenkinsClient {
         self.resolve_configured_url(href).unwrap_or_else(|| format_url(href))
     }
 
-    pub(super) fn relative_jenkins_url(&self, url: &str) -> Option<String> {
-        let base = Url::parse(&self.base_url).ok()?;
-        let parsed = Url::parse(url).ok()?;
-        if base.scheme() != parsed.scheme() || base.host_str() != parsed.host_str() || base.port() != parsed.port() {
-            return None;
-        }
+    pub(super) fn configured_base_path(&self) -> String {
+        self.base_url_with_trailing_slash()
+            .map(|url| url.path().to_string())
+            .unwrap_or_else(|_| "/".to_string())
+    }
 
-        Some(parsed.path().trim_start_matches('/').to_string())
+    pub(super) fn upstream_job_path_from_build(
+        &self,
+        polled_build_url: &str,
+        reported_build_url: Option<&str>,
+        number: u64,
+    ) -> String {
+        let base_path = self.configured_base_path();
+        let extract = |raw_url: &str| {
+            let rel = normalize_context_relative_path(raw_url, &base_path);
+            let job_rel = build_relative_url_to_job_url(&rel, number);
+            let canonical = canonical_jenkins_job_path(&job_rel);
+            (job_rel, canonical)
+        };
+
+        // Prefer the known polled URL when it resolves to a canonical Jenkins job path
+        // (handles reverse proxies where Jenkins reports a different internal prefix/host).
+        // Fall back to the server-reported build URL for non-canonical alias URLs.
+        let (polled_rel, polled_canonical) = extract(polled_build_url);
+        if let Some(canonical) = polled_canonical {
+            return canonical;
+        }
+        if let Some(reported) = reported_build_url {
+            let (_, reported_canonical) = extract(reported);
+            if let Some(canonical) = reported_canonical {
+                return canonical;
+            }
+        }
+        polled_rel
     }
 
     pub(super) fn queue_item_api_url(&self, queue_id: u64) -> Result<String, anyhow::Error> {
@@ -117,14 +143,106 @@ pub(super) fn extract_queue_item_id(queue_url: &str, base_url: Option<&str>) -> 
     }
 }
 
-pub(super) fn normalize_upstream_url(url: &str) -> String {
-    url.trim_end_matches('/').to_string()
+fn strip_context_path_from_abs_path<'a>(abs_path: &'a str, base_path: &str) -> &'a str {
+    if base_path == "/" {
+        return abs_path.trim_start_matches('/');
+    }
+    if let Some(rest) = abs_path.strip_prefix(base_path) {
+        // Strip the configured context path once at a segment boundary only when the
+        // remaining path begins with a Jenkins root segment (`job/` or `view/`).
+        if rest.starts_with("job/") || rest.starts_with("view/") {
+            return rest;
+        }
+    }
+    abs_path.trim_start_matches('/')
 }
 
-pub(super) fn relative_path_from_url(url: &str) -> String {
-    Url::parse(url)
-        .map(|parsed| parsed.path().trim_start_matches('/').to_string())
-        .unwrap_or_else(|_| url.trim_start_matches('/').to_string())
+pub(super) fn canonical_jenkins_job_path(rel_path: &str) -> Option<String> {
+    let trimmed = rel_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() < 2 || !segments.len().is_multiple_of(2) {
+        return None;
+    }
+
+    let mut canonical = Vec::with_capacity(segments.len());
+    let mut last_kind = "";
+    for pair in segments.chunks_exact(2) {
+        let (kind, name) = (pair[0], pair[1]);
+        if name.is_empty() || name == "." || name == ".." {
+            return None;
+        }
+        match kind {
+            "job" => {
+                canonical.push("job");
+                canonical.push(name);
+                last_kind = "job";
+            }
+            "view" => {
+                last_kind = "view";
+            }
+            _ => return None,
+        }
+    }
+    if last_kind != "job" || canonical.is_empty() {
+        return None;
+    }
+    Some(canonical.join("/"))
+}
+
+fn parse_path_with_url_encoding(raw: &str) -> (bool, String) {
+    if let Ok(parsed) = Url::parse(raw) {
+        return (true, parsed.path().to_string());
+    }
+    let is_root_relative = raw.starts_with('/');
+    let with_slash = if is_root_relative {
+        raw.to_string()
+    } else {
+        format!("/{raw}")
+    };
+    let abs_path = Url::parse("http://jenkins.local/")
+        .ok()
+        .and_then(|base| base.join(&with_slash).ok())
+        .map(|parsed| parsed.path().to_string())
+        .unwrap_or_else(|| {
+            let without_query = with_slash.split(['?', '#']).next().unwrap_or(&with_slash);
+            without_query.to_string()
+        });
+    (is_root_relative, abs_path)
+}
+
+pub(super) fn normalize_context_relative_path(raw: &str, base_path: &str) -> String {
+    let (is_server_rooted, abs_path) = parse_path_with_url_encoding(raw);
+    let rel = if is_server_rooted {
+        strip_context_path_from_abs_path(&abs_path, base_path)
+    } else {
+        let trimmed = abs_path.trim_start_matches('/');
+        // Standard Jenkins context-relative paths (`job/...`, `view/...`) must keep their full
+        // hierarchy and must not have `base_path` stripped (e.g. `job/team/job/top` under `/job/team`).
+        if trimmed.starts_with("job/") || trimmed.starts_with("view/") {
+            trimmed
+        } else {
+            strip_context_path_from_abs_path(&abs_path, base_path)
+        }
+    };
+    normalize_upstream_url(rel)
+}
+
+pub(super) fn normalize_relative_job_path(raw: &str) -> String {
+    let (_, abs_path) = parse_path_with_url_encoding(raw);
+    let rel = normalize_upstream_url(abs_path.trim_start_matches('/'));
+    canonical_jenkins_job_path(&rel).unwrap_or(rel)
+}
+
+pub(super) fn normalize_upstream_job_path(raw: &str, base_path: &str) -> String {
+    let rel = normalize_context_relative_path(raw, base_path);
+    canonical_jenkins_job_path(&rel).unwrap_or(rel)
+}
+
+pub(super) fn normalize_upstream_url(url: &str) -> String {
+    url.trim_end_matches('/').to_string()
 }
 
 pub(super) fn build_relative_url_to_job_url(build_relative_url: &str, build_number: u64) -> String {
