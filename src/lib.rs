@@ -24,6 +24,9 @@ pub mod prompt;
 pub mod spinner;
 #[doc(hidden)]
 pub mod terminal;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
 mod update;
 pub mod utils;
 

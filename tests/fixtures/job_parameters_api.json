@@ -1,0 +1,83 @@
+{
+  "property": [
+    {
+      "_class": "hudson.model.ParametersDefinitionProperty",
+      "parameterDefinitions": [
+        {
+          "_class": "hudson.model.StringParameterDefinition",
+          "defaultParameterValue": {
+            "_class": "hudson.model.StringParameterValue",
+            "value": "main"
+          },
+          "description": "git branch",
+          "name": "GIT_BRANCH",
+          "type": "StringParameterDefinition"
+        },
+        {
+          "_class": "hudson.model.PasswordParameterDefinition",
+          "defaultParameterValue": {
+            "_class": "hudson.model.PasswordParameterValue"
+          },
+          "description": "password parameter test",
+          "name": "PASSWORD",
+          "type": "PasswordParameterDefinition"
+        },
+        {
+          "_class": "hudson.model.FileParameterDefinition",
+          "name": "FILE_UPLOAD",
+          "type": "FileParameterDefinition"
+        },
+        {
+          "_class": "hudson.model.ChoiceParameterDefinition",
+          "defaultParameterValue": {
+            "_class": "hudson.model.StringParameterValue",
+            "value": "sit"
+          },
+          "description": "app",
+          "name": "APP_ENV",
+          "type": "ChoiceParameterDefinition",
+          "choices": [
+            "sit",
+            "uat",
+            "prod"
+          ]
+        },
+        {
+          "_class": "hudson.model.BooleanParameterDefinition",
+          "defaultParameterValue": {
+            "_class": "hudson.model.BooleanParameterValue",
+            "value": true
+          },
+          "description": "is debug",
+          "name": "IS_DEBUG",
+          "type": "BooleanParameterDefinition"
+        },
+        {
+          "_class": "hudson.model.TextParameterDefinition",
+          "defaultParameterValue": {
+            "_class": "hudson.model.TextParameterValue",
+            "value": "aa\nbb"
+          },
+          "description": null,
+          "name": "Multi-line",
+          "type": "TextParameterDefinition"
+        },
+        {
+          "_class": "com.cloudbees.plugins.credentials.CredentialsParameterDefinition",
+          "defaultParameterValue": {
+            "_class": "com.cloudbees.plugins.credentials.CredentialsParameterValue"
+          },
+          "description": null,
+          "name": "Credentials",
+          "type": "CredentialsParameterDefinition"
+        },
+        {
+          "_class": "hudson.model.RunParameterDefinition",
+          "name": "RUN_BUILD",
+          "type": "RunParameterDefinition",
+          "projectName": "example-job"
+        }
+      ]
+    }
+  ]
+}
