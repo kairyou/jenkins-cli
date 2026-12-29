@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::i18n::macros::t;
 use crate::jenkins::{
-    client::{ActiveTarget, JenkinsClient, StopAttempt, TargetInspectError, TargetState},
+    client::{CancelOutcome, JenkinsClient},
     Event,
 };
 use crate::prompt;
@@ -17,12 +17,6 @@ use crate::utils::{debug_enabled, debug_line, flush_stdin, prepare_terminal_for_
 // Configuration constants.
 const CTRL_C_DOUBLE_PRESS_WINDOW_MS: u64 = 500;
 const CTRL_C_EVENT_DEDUPE_WINDOW_MS: u64 = 120;
-const CANCEL_MAX_ATTEMPTS: u32 = 10;
-const CANCEL_UNKNOWN_MAX_ATTEMPTS: u32 = 3;
-const CANCEL_MAX_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
-const CANCEL_REQUEST_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(5);
-const CANCEL_RETRY_DELAY_MS: u64 = 1000;
-const CANCEL_VERIFY_DELAY_MS: u64 = 3000;
 
 // Shared Ctrl+C context used by the build/queue cancellation prompt.
 struct CtrlCContext {
@@ -193,17 +187,6 @@ macro_rules! debug_ctrlc {
     };
 }
 
-macro_rules! debug_cancel {
-    ($($arg:tt)*) => {
-        if debug_enabled() {
-            debug_line(&format!(
-                "[debug] cancel_build: {}",
-                format_args!($($arg)*)
-            ));
-        }
-    };
-}
-
 fn force_exit() -> ! {
     spinner::clear_active_spinner();
     prepare_terminal_for_exit();
@@ -364,10 +347,13 @@ pub async fn handle_ctrl_c(mut ctrlc_rx: mpsc::UnboundedReceiver<()>) {
         CTRL_C.set_phase(CtrlCPhase::Cancelling);
         let _ = event_sender.send(Event::CancelPolling).await;
         println!("{}", t!("cancelling-build").yellow());
-        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<CancelOutcome>();
         tokio::spawn(async move {
-            let _ = cancel_running_build(client, target_snapshot).await;
-            let _ = done_tx.send(());
+            let client_guard = client.read().await;
+            let outcome = client_guard
+                .cancel_target_snapshot(target_snapshot, report_cancel_build_id)
+                .await;
+            let _ = done_tx.send(outcome);
         });
         tokio::select! {
           _ = signal::ctrl_c() => {
@@ -382,8 +368,9 @@ pub async fn handle_ctrl_c(mut ctrlc_rx: mpsc::UnboundedReceiver<()>) {
               CTRL_C.set_phase(CtrlCPhase::Idle);
               eprintln!("{}", t!("cancel-build-unconfirmed").yellow());
           },
-          _ = &mut done_rx => {
-              // Cancellation completed (or timed out internally)
+          result = &mut done_rx => {
+              let outcome = result.unwrap_or(CancelOutcome::Unknown);
+              display_cancel_outcome(outcome);
           }
         }
 
@@ -450,284 +437,22 @@ pub async fn spawn_ctrl_c_key_listener(sender: mpsc::UnboundedSender<()>) {
     });
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelOutcome {
-    Cancelled,
-    AlreadyCompleted,
-    PermissionDenied,
-    Failed,
-    Unknown,
+fn report_cancel_build_id(build_id: u32) {
+    spinner::clear_active_spinner();
+    reset_terminal_line();
+    println!("{}: {}", t!("current-build-id"), build_id.to_string().cyan().bold());
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CancelConfig {
-    max_attempts: u32,
-    unknown_max_attempts: u32,
-    max_wait: tokio::time::Duration,
-    request_timeout: tokio::time::Duration,
-    retry_delay_ms: u64,
-    verify_delay_ms: u64,
-}
-
-impl Default for CancelConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: CANCEL_MAX_ATTEMPTS,
-            unknown_max_attempts: CANCEL_UNKNOWN_MAX_ATTEMPTS,
-            max_wait: CANCEL_MAX_WAIT,
-            request_timeout: CANCEL_REQUEST_TIMEOUT,
-            retry_delay_ms: CANCEL_RETRY_DELAY_MS,
-            verify_delay_ms: CANCEL_VERIFY_DELAY_MS,
-        }
-    }
-}
-
-fn finish_ok<T: std::fmt::Display>(msg: T) {
+fn display_cancel_outcome(outcome: CancelOutcome) {
     spinner::clear_active_spinner();
     prepare_terminal_for_exit();
-    println!("{msg}");
-}
-
-fn finish_err<T: std::fmt::Display>(msg: T) {
-    spinner::clear_active_spinner();
-    prepare_terminal_for_exit();
-    eprintln!("{msg}");
-}
-
-/// Inspect target snapshot with a short timeout to avoid hanging the cancel flow.
-async fn inspect_target_with_timeout(
-    client: &JenkinsClient,
-    target: &mut Option<ActiveTarget>,
-    request_timeout: tokio::time::Duration,
-) -> Result<TargetState, TargetInspectError> {
-    match tokio::time::timeout(request_timeout, client.inspect_target(target)).await {
-        Ok(result) => result,
-        Err(_) => Err(TargetInspectError::Transient),
-    }
-}
-
-/// Send a stop request for the fixed target snapshot with a timeout to prevent long stalls.
-async fn stop_target_with_timeout(
-    client: &JenkinsClient,
-    target: &Option<ActiveTarget>,
-    request_timeout: tokio::time::Duration,
-) -> StopAttempt {
-    match tokio::time::timeout(request_timeout, client.stop_target(target)).await {
-        Ok(attempt) => attempt,
-        Err(_) => StopAttempt::Uncertain,
-    }
-}
-
-async fn cancel_running_build(
-    client: std::sync::Arc<tokio::sync::RwLock<JenkinsClient>>,
-    target: Option<ActiveTarget>,
-) -> CancelOutcome {
-    cancel_running_build_with_config(client, target, CancelConfig::default()).await
-}
-
-fn remaining_budget(deadline: tokio::time::Instant, cap: tokio::time::Duration) -> Option<tokio::time::Duration> {
-    let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
-    if remaining.is_zero() {
-        None
-    } else {
-        Some(remaining.min(cap))
-    }
-}
-
-fn finish_timeout(stop_sent: bool) -> CancelOutcome {
-    debug_cancel!("timed out cancelling target");
-    if stop_sent {
-        finish_err(t!("cancel-build-unconfirmed").yellow());
-        return CancelOutcome::Unknown;
-    }
-    finish_err(t!("cancel-build-failed").red());
-    CancelOutcome::Failed
-}
-
-async fn sleep_within_deadline(deadline: tokio::time::Instant, delay_ms: u64) -> bool {
-    let Some(remaining) = remaining_budget(deadline, tokio::time::Duration::from_millis(delay_ms)) else {
-        return false;
-    };
-    tokio::time::sleep(remaining).await;
-    deadline > tokio::time::Instant::now()
-}
-
-async fn cancel_running_build_with_config(
-    client: std::sync::Arc<tokio::sync::RwLock<JenkinsClient>>,
-    mut target: Option<ActiveTarget>,
-    config: CancelConfig,
-) -> CancelOutcome {
-    let client_guard = client.read().await;
-    let deadline = tokio::time::Instant::now() + config.max_wait;
-    // Keep strictly monotonic per-phase attempt budgets so a Queue -> Build promotion always
-    // gets an independent stop budget while preventing any target from looping endlessly.
-    let mut transient_attempts = 0u32;
-    let mut queue_stop_attempts = 0u32;
-    let mut build_stop_attempts = 0u32;
-    let mut unknown_attempts = 0u32;
-    let mut printed_build_id: Option<u32> = None;
-    let mut stop_sent = false;
-    let mut queue_cancel_accepted = false;
-
-    debug_cancel!("start target={:?}", target);
-
-    loop {
-        let Some(inspect_timeout) = remaining_budget(deadline, config.request_timeout) else {
-            return finish_timeout(stop_sent);
-        };
-
-        debug_cancel!(
-            "checking target (transient={}/{}, queue_stops={}/{}, build_stops={}/{})",
-            transient_attempts,
-            config.max_attempts,
-            queue_stop_attempts,
-            config.max_attempts,
-            build_stop_attempts,
-            config.max_attempts
-        );
-
-        let state = match inspect_target_with_timeout(&client_guard, &mut target, inspect_timeout).await {
-            Ok(state) => state,
-            Err(TargetInspectError::PermissionDenied) => {
-                debug_cancel!("permission denied querying target");
-                finish_err(t!("cancel-build-failed").red());
-                return CancelOutcome::PermissionDenied;
-            }
-            Err(TargetInspectError::Transient) => {
-                debug_cancel!("transient error querying target");
-                transient_attempts += 1;
-                if transient_attempts >= config.max_attempts {
-                    if stop_sent {
-                        finish_err(t!("cancel-build-unconfirmed").yellow());
-                        return CancelOutcome::Unknown;
-                    }
-                    finish_err(t!("cancel-build-failed").red());
-                    return CancelOutcome::Failed;
-                }
-                if !sleep_within_deadline(deadline, config.retry_delay_ms).await {
-                    return finish_timeout(stop_sent);
-                }
-                continue;
-            }
-        };
-
-        debug_cancel!("state={:?}", state);
-
-        match state {
-            TargetState::Cancelled { .. } => {
-                finish_ok(t!("build-cancelled").green());
-                return CancelOutcome::Cancelled;
-            }
-            TargetState::Completed { .. } => {
-                finish_ok(t!("build-already-completed").yellow());
-                return CancelOutcome::AlreadyCompleted;
-            }
-            TargetState::NotFoundNoMatchingBuild => {
-                if queue_cancel_accepted {
-                    finish_ok(t!("build-cancelled").green());
-                    return CancelOutcome::Cancelled;
-                }
-                unknown_attempts += 1;
-                if unknown_attempts >= config.unknown_max_attempts {
-                    finish_err(t!("cancel-build-unconfirmed").yellow());
-                    return CancelOutcome::Unknown;
-                }
-                if !sleep_within_deadline(deadline, config.retry_delay_ms).await {
-                    return finish_timeout(stop_sent);
-                }
-            }
-            TargetState::Unknown => {
-                unknown_attempts += 1;
-                if unknown_attempts >= config.unknown_max_attempts {
-                    finish_err(t!("cancel-build-unconfirmed").yellow());
-                    return CancelOutcome::Unknown;
-                }
-                if !sleep_within_deadline(deadline, config.retry_delay_ms).await {
-                    return finish_timeout(stop_sent);
-                }
-            }
-            TargetState::Queued { queue_id } => {
-                if queue_stop_attempts >= config.max_attempts {
-                    finish_err(t!("cancel-build-failed").red());
-                    return CancelOutcome::Failed;
-                }
-                let Some(stop_timeout) = remaining_budget(deadline, config.request_timeout) else {
-                    return finish_timeout(stop_sent);
-                };
-                let had_prior_queue_stop = queue_stop_attempts > 0;
-                debug_cancel!("sending queue cancel for queue_id={}", queue_id);
-                let attempt = stop_target_with_timeout(&client_guard, &target, stop_timeout).await;
-                stop_sent = true;
-                queue_stop_attempts += 1;
-                match attempt {
-                    StopAttempt::Accepted => {
-                        queue_cancel_accepted = true;
-                        if had_prior_queue_stop && !sleep_within_deadline(deadline, config.verify_delay_ms).await {
-                            return finish_timeout(stop_sent);
-                        }
-                    }
-                    StopAttempt::Uncertain => {
-                        // Do not assume failure or success on 404/500/redirect/network uncertainty:
-                        // re-inspect immediately on the first uncertain attempt in case the item
-                        // raced into execution, and back off on repeated queued attempts.
-                        if had_prior_queue_stop && !sleep_within_deadline(deadline, config.retry_delay_ms).await {
-                            return finish_timeout(stop_sent);
-                        }
-                    }
-                    StopAttempt::PermissionDenied => {
-                        finish_err(t!("cancel-build-failed").red());
-                        return CancelOutcome::PermissionDenied;
-                    }
-                    StopAttempt::Failed => {
-                        finish_err(t!("cancel-build-failed").red());
-                        return CancelOutcome::Failed;
-                    }
-                }
-            }
-            TargetState::Running { id } => {
-                queue_cancel_accepted = false;
-                if let Some(num) = id {
-                    if printed_build_id != Some(num) {
-                        printed_build_id = Some(num);
-                        spinner::clear_active_spinner();
-                        reset_terminal_line();
-                        println!("{}: {}", t!("current-build-id"), num.to_string().cyan().bold());
-                    }
-                }
-                if build_stop_attempts >= config.max_attempts {
-                    finish_err(t!("cancel-build-failed").red());
-                    return CancelOutcome::Failed;
-                }
-                let Some(stop_timeout) = remaining_budget(deadline, config.request_timeout) else {
-                    return finish_timeout(stop_sent);
-                };
-                let had_prior_build_stop = build_stop_attempts > 0;
-                debug_cancel!("sending build stop for id={:?}", id);
-                let attempt = stop_target_with_timeout(&client_guard, &target, stop_timeout).await;
-                stop_sent = true;
-                build_stop_attempts += 1;
-                match attempt {
-                    StopAttempt::Accepted => {
-                        if had_prior_build_stop && !sleep_within_deadline(deadline, config.verify_delay_ms).await {
-                            return finish_timeout(stop_sent);
-                        }
-                    }
-                    StopAttempt::Uncertain => {
-                        if had_prior_build_stop && !sleep_within_deadline(deadline, config.retry_delay_ms).await {
-                            return finish_timeout(stop_sent);
-                        }
-                    }
-                    StopAttempt::PermissionDenied => {
-                        finish_err(t!("cancel-build-failed").red());
-                        return CancelOutcome::PermissionDenied;
-                    }
-                    StopAttempt::Failed => {
-                        finish_err(t!("cancel-build-failed").red());
-                        return CancelOutcome::Failed;
-                    }
-                }
-            }
+    match outcome {
+        CancelOutcome::Cancelled => println!("{}", t!("build-cancelled").green()),
+        CancelOutcome::AlreadyCompleted => println!("{}", t!("build-already-completed").yellow()),
+        CancelOutcome::PermissionDenied | CancelOutcome::Failed => {
+            eprintln!("{}", t!("cancel-build-failed").red());
         }
+        CancelOutcome::Unknown => eprintln!("{}", t!("cancel-build-unconfirmed").yellow()),
     }
 }
 

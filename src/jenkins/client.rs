@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
 // use super::{JenkinsJob, JenkinsResponse, JenkinsJobConfig, JenkinsJobParameter};
+mod cancellation;
 mod downstream;
 mod jobs;
 mod polling;
@@ -11,8 +12,9 @@ mod target;
 mod transport;
 mod url;
 
+pub(crate) use self::cancellation::CancelOutcome;
+pub(crate) use self::target::ActiveTarget;
 use self::target::TargetTracker;
-pub(crate) use self::target::{ActiveTarget, StopAttempt, TargetInspectError, TargetState};
 use crate::prompt;
 use crate::{
     jenkins::{cookie::CookieStore, JenkinsJobParameter, ParamInfo},
