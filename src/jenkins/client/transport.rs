@@ -147,7 +147,9 @@ impl JenkinsClient {
         let field = payload["crumbRequestField"].as_str();
         let crumb = payload["crumb"].as_str();
         match (field, crumb) {
-            (Some(field), Some(crumb)) => Ok(Some((field.to_string(), crumb.to_string()))),
+            (Some(field), Some(crumb)) if !field.is_empty() && !crumb.is_empty() => {
+                Ok(Some((field.to_string(), crumb.to_string())))
+            }
             _ => Ok(None),
         }
     }
@@ -192,14 +194,18 @@ impl JenkinsClient {
             StatusCode::FORBIDDEN => {
                 if let Some((field, crumb)) = self.try_get_crumb().await? {
                     let mut extra = HashMap::new();
-                    extra.insert(field.clone(), crumb.clone());
+                    extra.insert(field, crumb);
                     let retry = self.send_post_once(http_client, url, form, Some(extra)).await?;
                     if (retry.status() == StatusCode::UNAUTHORIZED || retry.status() == StatusCode::FORBIDDEN)
                         && self.refresh_cookie().await?
                     {
-                        let mut extra = HashMap::new();
-                        extra.insert(field, crumb);
-                        return self.send_post_once(http_client, url, form, Some(extra)).await;
+                        // Re-fetch crumb for the refreshed session; never reuse a pre-refresh crumb.
+                        let extra = self.try_get_crumb().await?.map(|(field, crumb)| {
+                            let mut headers = HashMap::new();
+                            headers.insert(field, crumb);
+                            headers
+                        });
+                        return self.send_post_once(http_client, url, form, extra).await;
                     }
                     Ok(retry)
                 } else {
