@@ -1,4 +1,9 @@
 use super::{build_matches_upstream, BuildIdentity};
+use crate::test_support::fixtures::{
+    BUILDS_EMPTY_JSON, BUILD_11_API_PATH, BUILD_11_RUNNING_JSON, BUILD_11_STOP_PATH, QUEUE_99_API_PATH,
+    QUEUE_99_CANCEL_PATH, QUEUE_99_EXECUTABLE_11_JSON, QUEUE_99_JSON,
+};
+use crate::test_support::mock_jenkins::{ExpectedExchange, MockJenkinsServer, MockResponse, ScriptedJenkinsServer};
 use serde_json::json;
 
 #[test]
@@ -134,59 +139,13 @@ fn resolves_configured_urls_without_duplicating_context_path_or_foreign_origin()
         "https://ci.example.org/jenkins/job/demo/11/"
     );
 }
-async fn accept_http_request(
-    listener: &tokio::net::TcpListener,
-) -> (tokio::net::TcpStream, String, std::collections::HashMap<String, String>) {
-    use tokio::io::AsyncReadExt;
-
-    let (mut stream, _) = listener.accept().await.unwrap();
-    let mut bytes = Vec::new();
-    let mut buf = [0; 2048];
-    while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
-        let n = stream.read(&mut buf).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buf[..n]);
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines = text.lines();
-    let request_line = lines.next().unwrap_or_default().to_string();
-    let mut headers = std::collections::HashMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
-    (stream, request_line, headers)
-}
-
-async fn write_http_response(
-    stream: &mut tokio::net::TcpStream,
-    status: &str,
-    extra_headers: &[(&str, &str)],
-    body: &str,
-) {
-    use tokio::io::AsyncWriteExt;
-
-    let mut raw = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (name, value) in extra_headers {
-        raw.push_str(&format!("{name}: {value}\r\n"));
-    }
-    raw.push_str("\r\n");
-    raw.push_str(body);
-    stream.write_all(raw.as_bytes()).await.unwrap();
-}
 
 #[tokio::test]
 async fn downstream_cancel_propagates_and_stops_only_snapshotted_target() {
     use super::*;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut server = MockJenkinsServer::start().await;
+    let url = server.url().to_string();
     let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
     let jobs: Vec<_> = ["A", "B"]
         .into_iter()
@@ -241,10 +200,9 @@ async fn downstream_cancel_propagates_and_stops_only_snapshotted_target() {
     let serve = async {
         let mut requests = Vec::new();
         for _ in 0..2 {
-            let (mut stream, line, _) = accept_http_request(&listener).await;
-            requests.push(line);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            write_http_response(&mut stream, "200 OK", &[], r#"{"number":1,"building":true}"#).await;
+            let req = server.next_request().await;
+            requests.push(req.request_line.clone());
+            req.respond(MockResponse::ok(r#"{"number":1,"building":true}"#).with_delay(Duration::from_millis(10)));
         }
         requests
     };
@@ -272,9 +230,8 @@ async fn downstream_cancel_propagates_and_stops_only_snapshotted_target() {
 async fn downstream_cancel_during_locate_retry_propagates_immediately() {
     use super::*;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
+    let mut server = MockJenkinsServer::start().await;
+    let client = std::sync::Arc::new(JenkinsClient::new(server.url(), None, None, None, None));
     let jobs: Vec<_> = ["A", "B"]
         .into_iter()
         .map(|name| DownstreamJobLink {
@@ -301,11 +258,10 @@ async fn downstream_cancel_during_locate_retry_propagates_immediately() {
             .await
     });
 
-    let (mut stream, line, _) = tokio::time::timeout(Duration::from_secs(2), accept_http_request(&listener))
-        .await
-        .unwrap();
-    assert!(line.starts_with("GET /job/A/api/json"));
-    write_http_response(&mut stream, "200 OK", &[], r#"{"builds":[]}"#).await;
+    let req = server.next_request_within(Duration::from_secs(2)).await;
+    assert_eq!(req.method, "GET");
+    assert!(req.path.starts_with("/job/A/api/json"));
+    req.respond_ok(BUILDS_EMPTY_JSON);
 
     // Cancel while locate_downstream_build_with_retry is sleeping before retry.
     tx.send(Event::CancelPolling).await.unwrap();
@@ -320,18 +276,38 @@ async fn downstream_cancel_during_locate_retry_propagates_immediately() {
         Some(&PollEndReason::CancelledByUser)
     );
     // Must not proceed to look up downstream job B.
-    assert!(tokio::time::timeout(Duration::from_millis(150), listener.accept())
-        .await
-        .is_err());
+    server.expect_no_request(Duration::from_millis(150)).await;
 }
 
 #[tokio::test]
 async fn downstream_ordinary_build_failure_continues_to_next_downstream() {
     use super::*;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::with_path_prefix(
+            "GET",
+            "/job/A/1/api/json",
+            MockResponse::ok(r#"{"building":false,"number":1,"result":"FAILURE"}"#),
+        ),
+        ExpectedExchange::with_path_prefix(
+            "GET",
+            "/job/A/1/logText/progressiveHtml",
+            MockResponse::console("build A failed\n", 10),
+        ),
+        ExpectedExchange::with_path_prefix(
+            "GET",
+            "/job/B/1/api/json",
+            MockResponse::ok(r#"{"building":false,"number":1,"result":"SUCCESS"}"#),
+        ),
+        ExpectedExchange::with_path_prefix(
+            "GET",
+            "/job/B/1/logText/progressiveHtml",
+            MockResponse::console("build B succeeded\n", 10),
+        ),
+    ])
+    .await;
+
+    let client = std::sync::Arc::new(JenkinsClient::new(server.url(), None, None, None, None));
     let jobs: Vec<_> = ["A", "B"]
         .into_iter()
         .map(|name| DownstreamJobLink {
@@ -348,49 +324,24 @@ async fn downstream_ordinary_build_failure_continues_to_next_downstream() {
         .collect();
     let (_tx, mut rx) = mpsc::channel(8);
 
-    let worker = client.clone();
-    let handle = tokio::spawn(async move {
-        worker
-            .maybe_follow_downstream_builds(
-                "ignored",
-                &jobs,
-                located,
-                Some(BuildIdentity {
-                    number: 1,
-                    upstream_url: "job/root".to_owned(),
-                }),
-                &mut rx,
-                &mut HashSet::new(),
-            )
-            .await
-    });
-
-    let serve = async {
-        let mut seen = Vec::new();
-        for (expected_prefix, body) in [
-            (
-                "GET /job/A/1/api/json",
-                r#"{"building":false,"number":1,"result":"FAILURE"}"#,
-            ),
-            ("GET /job/A/1/logText/progressiveHtml", "build A failed\n"),
-            (
-                "GET /job/B/1/api/json",
-                r#"{"building":false,"number":1,"result":"SUCCESS"}"#,
-            ),
-            ("GET /job/B/1/logText/progressiveHtml", "build B succeeded\n"),
-        ] {
-            let (mut stream, line, _) = accept_http_request(&listener).await;
-            assert!(line.starts_with(expected_prefix), "unexpected request: {line}");
-            seen.push(line);
-            write_http_response(&mut stream, "200 OK", &[("X-Text-Size", "10")], body).await;
-        }
-        seen
-    };
-
-    let (result, seen) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(handle, serve) })
-        .await
-        .expect("downstream failure test timed out");
-    let err = result.unwrap().unwrap_err();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.maybe_follow_downstream_builds(
+            "ignored",
+            &jobs,
+            located,
+            Some(BuildIdentity {
+                number: 1,
+                upstream_url: "job/root".to_owned(),
+            }),
+            &mut rx,
+            &mut HashSet::new(),
+        ),
+    )
+    .await
+    .expect("downstream failure test timed out")
+    .unwrap_err();
+    let seen = server.finish().await;
     assert!(err.downcast_ref::<PollEndReason>().is_none());
     assert_eq!(seen.len(), 4);
 }
@@ -399,8 +350,17 @@ async fn downstream_ordinary_build_failure_continues_to_next_downstream() {
 async fn snapshot_target_ignores_concurrent_shared_target_switch() {
     use super::*;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "GET",
+            "/job/A/1/api/json",
+            MockResponse::ok(r#"{"number":1,"building":true}"#),
+        ),
+        ExpectedExchange::new("POST", "/job/A/1/stop", MockResponse::ok("")),
+    ])
+    .await;
+
+    let url = server.url().to_string();
     let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
     client.set_active_target(Some(ActiveTarget::Build(format!("{url}/job/A/1"))));
     let mut snapshot = client.snapshot_active_target();
@@ -408,27 +368,18 @@ async fn snapshot_target_ignores_concurrent_shared_target_switch() {
     // Simulate shared target switching to B while cancelling A.
     client.set_active_target(Some(ActiveTarget::Build(format!("{url}/job/B/1"))));
 
-    let serve = async {
-        let mut requests = Vec::new();
-        for _ in 0..2 {
-            let (mut stream, line, _) = accept_http_request(&listener).await;
-            requests.push(line);
-            write_http_response(&mut stream, "200 OK", &[], r#"{"number":1,"building":true}"#).await;
-        }
-        requests
-    };
-    let cancel = async {
-        let state = client.inspect_target(&mut snapshot).await.unwrap();
-        assert_eq!(state, TargetState::Running { id: Some(1) });
-        client.stop_target(&snapshot).await
-    };
-
-    let (attempt, requests) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(cancel, serve) })
+    let state = tokio::time::timeout(Duration::from_secs(3), client.inspect_target(&mut snapshot))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, TargetState::Running { id: Some(1) });
+    let attempt = tokio::time::timeout(Duration::from_secs(3), client.stop_target(&snapshot))
         .await
         .unwrap();
+    let seen = server.finish().await;
     assert_eq!(attempt, StopAttempt::Accepted);
     assert_eq!(
-        requests,
+        seen.iter().map(|req| req.request_line.as_str()).collect::<Vec<_>>(),
         vec!["GET /job/A/1/api/json HTTP/1.1", "POST /job/A/1/stop HTTP/1.1"]
     );
 }
@@ -437,86 +388,61 @@ async fn snapshot_target_ignores_concurrent_shared_target_switch() {
 async fn cookie_rotation_across_queue_crumb_and_build_cancel_updates_subsequent_headers() {
     use super::*;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = ScriptedJenkinsServer::start(vec![
+        // 1. Queue GET rotates JSESSIONID -> q1
+        ExpectedExchange::new(
+            "GET",
+            QUEUE_99_API_PATH,
+            MockResponse::ok(QUEUE_99_JSON).with_header("Set-Cookie", "JSESSIONID=q1; Path=/"),
+        )
+        .expect_header("cookie", "JSESSIONID=init"),
+        // 2. Queue cancel POST sends q1, receives 403 + Set-Cookie f1
+        ExpectedExchange::new(
+            "POST",
+            QUEUE_99_CANCEL_PATH,
+            MockResponse::status("403 Forbidden", "").with_header("Set-Cookie", "JSESSIONID=f1; Path=/"),
+        )
+        .expect_header("cookie", "JSESSIONID=q1"),
+        // 3. Crumb GET sends f1, returns crumb + Set-Cookie c1
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-xyz"}"#)
+                .with_header("Set-Cookie", "JSESSIONID=c1; Path=/"),
+        )
+        .expect_header("cookie", "JSESSIONID=f1"),
+        // 4. Retried queue cancel POST sends c1 + Jenkins-Crumb, returns 500 + Set-Cookie p1
+        ExpectedExchange::new(
+            "POST",
+            QUEUE_99_CANCEL_PATH,
+            MockResponse::status("500 Internal Server Error", "").with_header("Set-Cookie", "JSESSIONID=p1; Path=/"),
+        )
+        .expect_header("cookie", "JSESSIONID=c1")
+        .expect_header("jenkins-crumb", "crumb-xyz"),
+        // 5. Queue re-check GET sends p1, returns executable #11
+        ExpectedExchange::new("GET", QUEUE_99_API_PATH, MockResponse::ok(QUEUE_99_EXECUTABLE_11_JSON))
+            .expect_header("cookie", "JSESSIONID=p1"),
+        // 6. Build GET sends p1, rotates cookie -> b1
+        ExpectedExchange::new(
+            "GET",
+            BUILD_11_API_PATH,
+            MockResponse::ok(BUILD_11_RUNNING_JSON).with_header("Set-Cookie", "JSESSIONID=b1; Path=/"),
+        )
+        .expect_header("cookie", "JSESSIONID=p1"),
+        // 7. Build stop POST sends b1, rotates cookie -> b2
+        ExpectedExchange::new(
+            "POST",
+            BUILD_11_STOP_PATH,
+            MockResponse::ok("").with_header("Set-Cookie", "JSESSIONID=b2; Path=/"),
+        )
+        .expect_header("cookie", "JSESSIONID=b1"),
+    ])
+    .await;
+
+    let url = server.url().to_string();
     let mut client = JenkinsClient::new(&url, None, Some("JSESSIONID=init"), None, None);
     client.job_url = Some(format!("{url}/job/example"));
     let mut target = Some(ActiveTarget::Queue(99));
-
-    let server = tokio::spawn(async move {
-        // 1. Queue GET rotates JSESSIONID -> q1
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "GET /queue/item/99/api/json HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=init"));
-        write_http_response(
-            &mut stream,
-            "200 OK",
-            &[("Set-Cookie", "JSESSIONID=q1; Path=/")],
-            r#"{"id":99}"#,
-        )
-        .await;
-
-        // 2. Queue cancel POST sends q1, receives 403 + Set-Cookie f1
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "POST /queue/cancelItem?id=99 HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=q1"));
-        write_http_response(
-            &mut stream,
-            "403 Forbidden",
-            &[("Set-Cookie", "JSESSIONID=f1; Path=/")],
-            "",
-        )
-        .await;
-
-        // 3. Crumb GET sends f1, returns crumb + Set-Cookie c1
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "GET /crumbIssuer/api/json HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=f1"));
-        write_http_response(
-            &mut stream,
-            "200 OK",
-            &[("Set-Cookie", "JSESSIONID=c1; Path=/")],
-            r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-xyz"}"#,
-        )
-        .await;
-
-        // 4. Retried queue cancel POST sends c1 + Jenkins-Crumb, returns 500 + Set-Cookie p1
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "POST /queue/cancelItem?id=99 HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=c1"));
-        assert_eq!(headers.get("jenkins-crumb").map(String::as_str), Some("crumb-xyz"));
-        write_http_response(
-            &mut stream,
-            "500 Internal Server Error",
-            &[("Set-Cookie", "JSESSIONID=p1; Path=/")],
-            "",
-        )
-        .await;
-
-        // 5. Queue re-check GET sends p1, returns executable #11
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "GET /queue/item/99/api/json HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=p1"));
-        write_http_response(&mut stream, "200 OK", &[], r#"{"id":99,"executable":{"number":11}}"#).await;
-
-        // 6. Build GET sends p1, rotates cookie -> b1
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "GET /job/example/11/api/json HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=p1"));
-        write_http_response(
-            &mut stream,
-            "200 OK",
-            &[("Set-Cookie", "JSESSIONID=b1; Path=/")],
-            r#"{"number":11,"building":true}"#,
-        )
-        .await;
-
-        // 7. Build stop POST sends b1, rotates cookie -> b2
-        let (mut stream, line, headers) = accept_http_request(&listener).await;
-        assert_eq!(line, "POST /job/example/11/stop HTTP/1.1");
-        assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=b1"));
-        write_http_response(&mut stream, "200 OK", &[("Set-Cookie", "JSESSIONID=b2; Path=/")], "").await;
-    });
 
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), client.inspect_target(&mut target))
@@ -550,9 +476,20 @@ async fn cookie_rotation_across_queue_crumb_and_build_cancel_updates_subsequent_
             .unwrap(),
         StopAttempt::Accepted
     );
-    tokio::time::timeout(Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    server.finish().await;
     assert_eq!(client.cookie_store.get_value("JSESSIONID").as_deref(), Some("b2"));
+}
+
+#[test]
+fn mock_http_request_parser_ignores_body_headers_and_rejects_incomplete_head() {
+    use crate::test_support::mock_jenkins::parse_http_request_head;
+
+    let raw = b"POST /queue/cancelItem?id=99 HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: JSESSIONID=real\r\n\r\nCookie: JSESSIONID=spoofed\r\n";
+    let parsed = parse_http_request_head(raw).expect("complete head should parse");
+    assert_eq!(parsed.method, "POST");
+    assert_eq!(parsed.path, "/queue/cancelItem?id=99");
+    assert_eq!(parsed.header("cookie"), Some("JSESSIONID=real"));
+
+    let incomplete = b"GET /queue/item/99/api/json HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    assert!(parse_http_request_head(incomplete).is_none());
 }

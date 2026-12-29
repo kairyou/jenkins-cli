@@ -2,70 +2,13 @@ use jenkins::{
     constants::DEFAULT_PARAM_VALUE,
     jenkins::{parse_job_parameters_from_json, parse_job_parameters_from_xml},
 };
-use serde_json::json;
+
+const JOB_PARAMETERS_CONFIG_XML: &str = include_str!("fixtures/job_parameters_config.xml");
+const JOB_PARAMETERS_API_JSON: &str = include_str!("fixtures/job_parameters_api.json");
 
 #[test]
 fn parse_parameters_from_xml() {
-    let xml_data = r#"
-        <flow-definition plugin="workflow-job@1308.v58d48a_763b_31">
-            <properties>
-                <hudson.model.ParametersDefinitionProperty>
-                    <parameterDefinitions>
-                        <hudson.model.StringParameterDefinition>
-                            <name>Git_Branch</name>
-                            <defaultValue>master</defaultValue>
-                            <trim>true</trim>
-                        </hudson.model.StringParameterDefinition>
-                        <hudson.model.ChoiceParameterDefinition>
-                            <name>APP_ENV</name>
-                            <choices class="java.util.Arrays$ArrayList">
-                                <a class="string-array">
-                                    <string/>
-                                    <string>sit</string>
-                                    <string>uat</string>
-                                </a>
-                            </choices>
-                        </hudson.model.ChoiceParameterDefinition>
-                        <hudson.model.BooleanParameterDefinition>
-                            <name>Boolean test</name>
-                            <description>Boolean &amp; safe!</description>
-                            <defaultValue>true</defaultValue>
-                        </hudson.model.BooleanParameterDefinition>
-                        <hudson.model.FileParameterDefinition>
-                            <name>File test</name>
-                            <description>File!</description>
-                        </hudson.model.FileParameterDefinition>
-                        <hudson.model.TextParameterDefinition>
-                            <name>Multi-line test</name>
-                            <description>Multi-line</description>
-                            <defaultValue>Multi-line Multi-line</defaultValue>
-                            <trim>false</trim>
-                        </hudson.model.TextParameterDefinition>
-                        <hudson.model.PasswordParameterDefinition>
-                            <name>Password test</name>
-                            <description>Password</description>
-                            <defaultValue>{AQAAABAAAAAQcrJMptYjOKgrP/MgQtgtUApDcvwu65D01Zerc7evgF4=}</defaultValue>
-                        </hudson.model.PasswordParameterDefinition>
-                        <com.cloudbees.plugins.credentials.CredentialsParameterDefinition plugin="credentials@1254.vb_96f366e7b_a_d">
-                            <name>Credentials test</name>
-                            <description>Credentials!</description>
-                            <defaultValue>6a1653e8-77a5-4fc2-a5cb-949663237aec</defaultValue>
-                            <credentialType>com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl</credentialType>
-                            <required>true</required>
-                        </com.cloudbees.plugins.credentials.CredentialsParameterDefinition>
-                        <hudson.model.RunParameterDefinition>
-                            <name>Run test</name>
-                            <description>Run!</description>
-                            <projectName>project: example-job</projectName>
-                            <filter>ALL</filter>
-                        </hudson.model.RunParameterDefinition>
-                    </parameterDefinitions>
-                </hudson.model.ParametersDefinitionProperty>
-            </properties>
-        </flow-definition>
-    "#;
-
-    let parameters = parse_job_parameters_from_xml(xml_data);
+    let parameters = parse_job_parameters_from_xml(JOB_PARAMETERS_CONFIG_XML);
 
     assert_eq!(parameters.len(), 5);
     assert_eq!(parameters[0].name, "Git_Branch");
@@ -88,89 +31,7 @@ fn parse_parameters_from_xml() {
 
 #[test]
 fn parse_parameters_from_json() {
-    let json_data = json!({
-        "property": [
-            {
-                "_class": "hudson.model.ParametersDefinitionProperty",
-                "parameterDefinitions": [
-                    {
-                        "_class": "hudson.model.StringParameterDefinition",
-                        "defaultParameterValue": {
-                            "_class": "hudson.model.StringParameterValue",
-                            "value": "main"
-                        },
-                        "description": "git branch",
-                        "name": "GIT_BRANCH",
-                        "type": "StringParameterDefinition"
-                    },
-                    {
-                        "_class": "hudson.model.PasswordParameterDefinition",
-                        "defaultParameterValue": {
-                            "_class": "hudson.model.PasswordParameterValue"
-                        },
-                        "description": "password parameter test",
-                        "name": "PASSWORD",
-                        "type": "PasswordParameterDefinition"
-                    },
-                    {
-                        "_class": "hudson.model.FileParameterDefinition",
-                        "name": "FILE_UPLOAD",
-                        "type": "FileParameterDefinition"
-                    },
-                    {
-                        "_class": "hudson.model.ChoiceParameterDefinition",
-                        "defaultParameterValue": {
-                            "_class": "hudson.model.StringParameterValue",
-                            "value": "sit"
-                        },
-                        "description": "app",
-                        "name": "APP_ENV",
-                        "type": "ChoiceParameterDefinition",
-                        "choices": [
-                            "sit",
-                            "uat",
-                            "prod"
-                        ]
-                    },
-                    {
-                        "_class": "hudson.model.BooleanParameterDefinition",
-                        "defaultParameterValue": {
-                            "_class": "hudson.model.BooleanParameterValue",
-                            "value": true
-                        },
-                        "description": "is debug",
-                        "name": "IS_DEBUG",
-                        "type": "BooleanParameterDefinition"
-                    },
-                    {
-                        "_class": "hudson.model.TextParameterDefinition",
-                        "defaultParameterValue": {
-                            "_class": "hudson.model.TextParameterValue",
-                            "value": "aa\nbb"
-                        },
-                        "description": null,
-                        "name": "Multi-line",
-                        "type": "TextParameterDefinition"
-                    },
-                    {
-                        "_class": "com.cloudbees.plugins.credentials.CredentialsParameterDefinition",
-                        "defaultParameterValue": {
-                            "_class": "com.cloudbees.plugins.credentials.CredentialsParameterValue"
-                        },
-                        "description": null,
-                        "name": "Credentials",
-                        "type": "CredentialsParameterDefinition"
-                    },
-                    {
-                        "_class": "hudson.model.RunParameterDefinition",
-                        "name": "RUN_BUILD",
-                        "type": "RunParameterDefinition",
-                        "projectName": "example-job"
-                    }
-                ]
-            }
-        ]
-    });
+    let json_data: serde_json::Value = serde_json::from_str(JOB_PARAMETERS_API_JSON).unwrap();
 
     let parameters = parse_job_parameters_from_json(&json_data);
     // FILE_UPLOAD, Credentials and RUN_BUILD should be filtered out.
