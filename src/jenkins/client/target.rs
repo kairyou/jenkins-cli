@@ -8,7 +8,7 @@ use crate::utils::format_url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum TargetState {
+pub(super) enum TargetState {
     Queued { queue_id: u64 },
     Running { id: Option<u32> },
     Cancelled { id: Option<u32> },
@@ -19,14 +19,14 @@ pub(crate) enum TargetState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum TargetInspectError {
+pub(super) enum TargetInspectError {
     PermissionDenied,
     Transient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum StopAttempt {
+pub(super) enum StopAttempt {
     Accepted,
     Uncertain,
     PermissionDenied,
@@ -164,7 +164,7 @@ impl JenkinsClient {
         Ok(TargetState::NotFoundNoMatchingBuild)
     }
 
-    pub(crate) async fn inspect_target(
+    pub(super) async fn inspect_target(
         &self,
         target: &mut Option<ActiveTarget>,
     ) -> Result<TargetState, TargetInspectError> {
@@ -233,7 +233,7 @@ impl JenkinsClient {
         }
     }
 
-    pub(crate) async fn stop_target(&self, target: &Option<ActiveTarget>) -> StopAttempt {
+    pub(super) async fn stop_target(&self, target: &Option<ActiveTarget>) -> StopAttempt {
         match target {
             Some(ActiveTarget::Build(build_url)) => {
                 let api_url = format_url(&format!("{build_url}/stop"));

@@ -1,4 +1,5 @@
 use super::downstream::{build_matches_upstream, BuildIdentity, DownstreamBuild};
+use super::target::{StopAttempt, TargetState};
 use super::url::{build_relative_url_to_job_url, extract_queue_item_id};
 use crate::jenkins::console_html::DownstreamJobLink;
 use crate::jenkins::Event;
