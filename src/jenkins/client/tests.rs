@@ -3,8 +3,9 @@ use super::url::{build_relative_url_to_job_url, extract_queue_item_id};
 use crate::jenkins::console_html::DownstreamJobLink;
 use crate::jenkins::Event;
 use crate::test_support::fixtures::{
-    BUILDS_EMPTY_JSON, BUILD_11_API_PATH, BUILD_11_RUNNING_JSON, BUILD_11_STOP_PATH, QUEUE_99_API_PATH,
-    QUEUE_99_CANCEL_PATH, QUEUE_99_EXECUTABLE_11_JSON, QUEUE_99_JSON,
+    BUILDS_EMPTY_JSON, BUILDS_WITH_MATCHING_QUEUE_99_JSON, BUILD_11_API_PATH, BUILD_11_RUNNING_JSON,
+    BUILD_11_STOP_PATH, EXAMPLE_BUILDS_TREE_PATH, QUEUE_99_API_PATH, QUEUE_99_CANCEL_PATH, QUEUE_99_EXECUTABLE_11_JSON,
+    QUEUE_99_JSON,
 };
 use crate::test_support::mock_jenkins::{ExpectedExchange, MockJenkinsServer, MockResponse, ScriptedJenkinsServer};
 use serde_json::json;
@@ -394,6 +395,127 @@ async fn snapshot_target_ignores_concurrent_shared_target_switch() {
     assert_eq!(
         seen.iter().map(|req| req.request_line.as_str()).collect::<Vec<_>>(),
         vec!["GET /job/A/1/api/json HTTP/1.1", "POST /job/A/1/stop HTTP/1.1"]
+    );
+}
+
+#[tokio::test]
+async fn stale_queue_snapshot_promotion_via_executable_does_not_overwrite_switched_shared_target() {
+    use super::*;
+
+    let mut server = MockJenkinsServer::start().await;
+    let url = server.url().to_string();
+    let mut client = JenkinsClient::new(&url, None, None, None, None);
+    client.job_url = Some(format!("{url}/job/example"));
+    let client = std::sync::Arc::new(client);
+    client.set_active_target(Some(ActiveTarget::Queue(99)));
+    let mut snapshot = client.snapshot_active_target();
+
+    let switched_shared = Some(ActiveTarget::Build(format!("{url}/job/other/20")));
+    let inspect_client = client.clone();
+    let switch_client = client.clone();
+    let switch_target = switched_shared.clone();
+
+    let (state, inspect_requests) = tokio::time::timeout(Duration::from_secs(3), async {
+        let inspect = async { inspect_client.inspect_target(&mut snapshot).await };
+        let serve = async {
+            let queue_req = server.next_request().await;
+            assert_eq!(queue_req.method, "GET");
+            assert_eq!(queue_req.path, QUEUE_99_API_PATH);
+            let queue_line = queue_req.request_line.clone();
+
+            // Switch shared target while the queue GET is in flight across `.await`.
+            switch_client.set_active_target(switch_target);
+            queue_req.respond_ok(QUEUE_99_EXECUTABLE_11_JSON);
+
+            let build_req = server.next_request().await;
+            assert_eq!(build_req.method, "GET");
+            assert_eq!(build_req.path, BUILD_11_API_PATH);
+            let build_line = build_req.request_line.clone();
+            build_req.respond_ok(BUILD_11_RUNNING_JSON);
+
+            vec![queue_line, build_line]
+        };
+        tokio::join!(inspect, serve)
+    })
+    .await
+    .expect("in-flight queue promotion test timed out");
+
+    assert_eq!(state.unwrap(), TargetState::Running { id: Some(11) });
+    assert_eq!(snapshot, Some(ActiveTarget::Build(format!("{url}/job/example/11"))));
+    assert_eq!(client.snapshot_active_target(), switched_shared);
+
+    let (attempt, stop_line) = tokio::time::timeout(Duration::from_secs(3), async {
+        let stop = async { client.stop_target(&snapshot).await };
+        let serve = async {
+            let stop_req = server.next_request().await;
+            assert_eq!(stop_req.method, "POST");
+            assert_eq!(stop_req.path, BUILD_11_STOP_PATH);
+            let stop_line = stop_req.request_line.clone();
+            stop_req.respond_ok("");
+            stop_line
+        };
+        tokio::join!(stop, serve)
+    })
+    .await
+    .expect("stop target timed out");
+
+    assert_eq!(attempt, StopAttempt::Accepted);
+    assert_eq!(
+        [inspect_requests, vec![stop_line]].concat(),
+        vec![
+            format!("GET {QUEUE_99_API_PATH} HTTP/1.1"),
+            format!("GET {BUILD_11_API_PATH} HTTP/1.1"),
+            format!("POST {BUILD_11_STOP_PATH} HTTP/1.1"),
+        ]
+    );
+    server.expect_no_request(Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn stale_queue_snapshot_promotion_via_404_queue_id_fallback_does_not_overwrite_switched_shared_target() {
+    use super::*;
+
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new("GET", QUEUE_99_API_PATH, MockResponse::status("404 Not Found", "")),
+        ExpectedExchange::new(
+            "GET",
+            EXAMPLE_BUILDS_TREE_PATH,
+            MockResponse::ok(BUILDS_WITH_MATCHING_QUEUE_99_JSON),
+        ),
+        ExpectedExchange::new("POST", BUILD_11_STOP_PATH, MockResponse::ok("")),
+    ])
+    .await;
+
+    let url = server.url().to_string();
+    let mut client = JenkinsClient::new(&url, None, None, None, None);
+    client.job_url = Some(format!("{url}/job/example"));
+    client.set_active_target(Some(ActiveTarget::Queue(99)));
+    let mut snapshot = client.snapshot_active_target();
+
+    // Shared target switches to a different queue item before Queue(99) hits 404 fallback.
+    let switched_shared = Some(ActiveTarget::Queue(100));
+    client.set_active_target(switched_shared.clone());
+
+    let state = tokio::time::timeout(Duration::from_secs(3), client.inspect_target(&mut snapshot))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, TargetState::Running { id: Some(11) });
+    assert_eq!(snapshot, Some(ActiveTarget::Build(format!("{url}/job/example/11"))));
+    assert_eq!(client.snapshot_active_target(), switched_shared);
+
+    let attempt = tokio::time::timeout(Duration::from_secs(3), client.stop_target(&snapshot))
+        .await
+        .unwrap();
+    let seen = server.finish().await;
+    assert_eq!(attempt, StopAttempt::Accepted);
+    assert_eq!(
+        seen.iter().map(|req| req.request_line.as_str()).collect::<Vec<_>>(),
+        vec![
+            format!("GET {QUEUE_99_API_PATH} HTTP/1.1"),
+            format!("GET {EXAMPLE_BUILDS_TREE_PATH} HTTP/1.1"),
+            format!("POST {BUILD_11_STOP_PATH} HTTP/1.1"),
+        ]
     );
 }
 
