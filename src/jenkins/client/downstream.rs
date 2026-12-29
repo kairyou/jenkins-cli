@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 
-use super::url::{build_relative_url_to_job_url, normalize_upstream_url, relative_path_from_url};
+use super::url::{normalize_relative_job_path, normalize_upstream_job_path};
 use super::JenkinsClient;
 use crate::jenkins::console_html::DownstreamJobLink;
 use crate::utils::format_url;
@@ -25,16 +25,9 @@ impl JenkinsClient {
         let number = build_info["number"]
             .as_u64()
             .ok_or_else(|| anyhow!("missing upstream build number"))?;
-        let url = build_info["url"].as_str().unwrap_or(build_url).to_string();
-        let build_relative_url = self
-            .relative_jenkins_url(&url)
-            .unwrap_or_else(|| relative_path_from_url(&url));
-        let upstream_url = build_relative_url_to_job_url(&build_relative_url, number);
+        let upstream_url = self.upstream_job_path_from_build(build_url, build_info["url"].as_str(), number);
 
-        Ok(BuildIdentity {
-            number,
-            upstream_url: normalize_upstream_url(&upstream_url),
-        })
+        Ok(BuildIdentity { number, upstream_url })
     }
 
     pub(super) async fn locate_downstream_build(
@@ -54,9 +47,10 @@ impl JenkinsClient {
         let Some(builds) = job_info["builds"].as_array() else {
             return Ok(None);
         };
+        let base_path = self.configured_base_path();
 
         for build in builds {
-            if build_matches_upstream(build, upstream) {
+            if build_matches_upstream(build, upstream, &base_path) {
                 if let Some(url) = build["url"].as_str() {
                     return Ok(Some(DownstreamBuild {
                         job: job.clone(),
@@ -74,10 +68,12 @@ impl JenkinsClient {
     }
 }
 
-pub(super) fn build_matches_upstream(build: &serde_json::Value, upstream: &BuildIdentity) -> bool {
+pub(super) fn build_matches_upstream(build: &serde_json::Value, upstream: &BuildIdentity, base_path: &str) -> bool {
     let Some(actions) = build["actions"].as_array() else {
         return false;
     };
+    // `upstream.upstream_url` is already context-relative; do not strip `base_path` again.
+    let expected_upstream = normalize_relative_job_path(&upstream.upstream_url);
 
     for action in actions {
         let Some(causes) = action["causes"].as_array() else {
@@ -86,11 +82,11 @@ pub(super) fn build_matches_upstream(build: &serde_json::Value, upstream: &Build
 
         for cause in causes {
             let upstream_build = cause["upstreamBuild"].as_u64();
-            let upstream_url = cause["upstreamUrl"].as_str().map(normalize_upstream_url);
+            let upstream_url = cause["upstreamUrl"]
+                .as_str()
+                .map(|url| normalize_upstream_job_path(url, base_path));
 
-            if upstream_build == Some(upstream.number)
-                && upstream_url.as_deref() == Some(upstream.upstream_url.as_str())
-            {
+            if upstream_build == Some(upstream.number) && upstream_url.as_deref() == Some(expected_upstream.as_str()) {
                 return true;
             }
         }
