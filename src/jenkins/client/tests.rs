@@ -493,3 +493,68 @@ fn mock_http_request_parser_ignores_body_headers_and_rejects_incomplete_head() {
     let incomplete = b"GET /queue/item/99/api/json HTTP/1.1\r\nHost: 127.0.0.1\r\n";
     assert!(parse_http_request_head(incomplete).is_none());
 }
+
+#[tokio::test]
+async fn cookie_refresh_resolves_templates_and_extracts_body_json_cookie_updates() {
+    use super::*;
+    use crate::models::{CookieRefreshConfig, CookieRefreshRequest};
+
+    let project_json = json!({
+        "_class": "hudson.model.FreeStyleProject",
+        "name": "demo",
+        "displayName": "Demo Job",
+        "url": "http://example/job/demo/"
+    })
+    .to_string();
+
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok(r#"{"data":{"token":"fresh-1"}}"#),
+        )
+        .expect_header("Cookie", "refresh_tok=rt-0; session=stale"),
+        ExpectedExchange::new("GET", "/job/demo/api/json", MockResponse::ok(project_json.clone()))
+            .expect_header("Cookie", "refresh_tok=rt-0; session=fresh-1"),
+        ExpectedExchange::new("GET", "/job/demo/api/json", MockResponse::ok(project_json))
+            .expect_header("Cookie", "refresh_tok=rt-0; session=fresh-1"),
+    ])
+    .await;
+
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        request: CookieRefreshRequest {
+            json: json!({ "refreshToken": "${cookie.refresh_tok}" }),
+            ..Default::default()
+        },
+        cookie_updates: HashMap::from([("session".to_string(), "body.json:data.token".to_string())]),
+    };
+
+    let mut client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
+    // Replace CookieStore with persist_keys = None so update_from_pairs never touches user config.
+    client.cookie_store = CookieStore::new(None, None);
+    client.cookie_store.update_from_pairs(
+        vec![
+            ("refresh_tok".to_string(), "rt-0".to_string()),
+            ("session".to_string(), "stale".to_string()),
+        ],
+        &client.base_url,
+    );
+
+    let job_url = format!("{}/job/demo", server.url());
+    let first = client.get_project(&job_url).await.unwrap();
+    let second = client.get_project(&job_url).await.unwrap();
+    assert_eq!(first.name, "demo");
+    assert_eq!(second.name, "demo");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests.iter().filter(|req| req.path == "/auth/refresh").count(),
+        1,
+        "initial cookie refresh should run only once across consecutive requests"
+    );
+    let refresh_body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(refresh_body, json!({ "refreshToken": "rt-0" }));
+}
