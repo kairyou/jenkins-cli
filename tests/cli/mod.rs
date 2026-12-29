@@ -1,5 +1,8 @@
 use std::path::Path;
 #[cfg(unix)]
+mod service_match_and_cookie;
+
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
