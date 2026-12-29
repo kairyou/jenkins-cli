@@ -4,8 +4,9 @@ use common::fixtures::{
     BUILDS_OTHER_QUEUE_88_JSON, BUILD_11_API_PATH, BUILD_11_RUNNING_JSON, BUILD_11_STOP_PATH, EXAMPLE_BUILDS_TREE_PATH,
     QUEUE_99_API_PATH, QUEUE_99_BLOCKED_BY_10_JSON, QUEUE_99_CANCELLED_JSON, QUEUE_99_CANCEL_PATH,
 };
-use common::mock_jenkins::{MockJenkinsServer, MockResponse};
+use common::mock_jenkins::{ExpectedExchange, MockJenkinsServer, MockResponse, ScriptedJenkinsServer};
 use jenkins::jenkins::{client::JenkinsClient, Event};
+use jenkins::models::CookieRefreshConfig;
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
@@ -244,4 +245,94 @@ async fn queue_item_404_without_matching_queue_id_returns_error_not_completed() 
 
     sender.send(Event::CancelPolling).await.unwrap();
     assert!(polling.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn is_building_and_cancel_build_return_error_without_network_when_no_target_or_job_url() {
+    let mut server = MockJenkinsServer::start().await;
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+
+    for job_url in [None, Some(""), Some("   ")] {
+        let mut client = JenkinsClient::new(server.url(), None, None, Some(refresh_config.clone()), None);
+        client.job_url = job_url.map(str::to_string);
+
+        let status_err = client
+            .is_building()
+            .await
+            .err()
+            .expect("is_building should error when no active target or job_url is configured");
+        assert!(
+            status_err.to_string().contains("job_url"),
+            "unexpected error: {status_err}"
+        );
+
+        let cancel_none_err = client
+            .cancel_build(None)
+            .await
+            .expect_err("cancel_build(None) should error when no active target or job_url is configured");
+        assert!(
+            cancel_none_err.to_string().contains("job_url"),
+            "unexpected error: {cancel_none_err}"
+        );
+
+        let cancel_num_err = client
+            .cancel_build(Some(11))
+            .await
+            .expect_err("cancel_build(Some(11)) should error when no active target or job_url is configured");
+        assert!(
+            cancel_num_err.to_string().contains("job_url"),
+            "unexpected error: {cancel_num_err}"
+        );
+    }
+
+    // Must not issue any API request or trigger cookie refresh.
+    server.expect_no_request(Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn active_target_takes_priority_in_is_building_and_cancel_build_even_without_job_url() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new("POST", "/job/example/build", MockResponse::created("/queue/item/42/")),
+        ExpectedExchange::new(
+            "GET",
+            "/queue/item/42/api/json",
+            MockResponse::ok(r#"{"id":42,"blocked":true}"#),
+        ),
+        ExpectedExchange::new("POST", "/queue/cancelItem?id=42", MockResponse::no_content()),
+    ])
+    .await;
+
+    let client = JenkinsClient::new(server.url(), None, None, None, None);
+    assert!(client.job_url.is_none());
+
+    let job_url = format!("{}/job/example", server.url());
+    client.trigger_build(&job_url, HashMap::new()).await.unwrap();
+    assert!(client.job_url.is_none());
+
+    let status = client.is_building().await.unwrap();
+    assert!(status.in_queue);
+    client.cancel_build(None).await.unwrap();
+
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn legacy_cancel_build_with_job_url_supports_explicit_number_and_last_build() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new("POST", "/job/example/11/stop", MockResponse::ok("")),
+        ExpectedExchange::new("POST", "/job/example/lastBuild/stop", MockResponse::ok("")),
+    ])
+    .await;
+
+    let mut client = JenkinsClient::new(server.url(), None, None, None, None);
+    client.job_url = Some(format!("{}/job/example", server.url()));
+
+    client.cancel_build(Some(11)).await.unwrap();
+    client.cancel_build(None).await.unwrap();
+
+    server.finish().await;
 }

@@ -247,7 +247,20 @@ impl JenkinsClient {
         }
     }
 
-    /// Check if there is an ongoing build and return the build status and number
+    fn configured_job_url(&self, action: &str) -> Result<&str, anyhow::Error> {
+        self.job_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| anyhow!("Cannot {action}: no active build target or job_url configured"))
+    }
+
+    /// Check if there is an ongoing build and return the build status and number.
+    ///
+    /// When an active target (queue item or build) is tracked, inspects that target directly
+    /// even if `job_url` is unset. Otherwise requires a non-empty `job_url` and falls back to
+    /// job-level build status inspection; returns an error without issuing HTTP requests if
+    /// neither is available.
     #[allow(dead_code)]
     pub async fn is_building(&self) -> Result<BuildStatus, anyhow::Error> {
         let mut target = self.snapshot_active_target();
@@ -281,7 +294,7 @@ impl JenkinsClient {
                 Err(TargetInspectError::Transient) => Err(anyhow!("Failed to check build status")),
             };
         }
-        let job_url = self.job_url.as_ref().unwrap();
+        let job_url = self.configured_job_url("check build status")?;
         let job_api_url = format_url(&format!(
             "{}/api/json?tree=inQueue,lastBuild[number],lastCompletedBuild[number]",
             job_url
@@ -338,6 +351,13 @@ impl JenkinsClient {
         })
     }
 
+    /// Cancel the active build/queue item, or fall back to cancelling on `job_url`.
+    ///
+    /// When an active target is tracked, cancels that exact target even if `job_url` is unset.
+    /// Otherwise requires a non-empty `job_url`: `Some(number)` sends `POST {job_url}/{number}/stop`,
+    /// while `None` keeps legacy compatibility by sending `POST {job_url}/lastBuild/stop`.
+    /// Returns an error without issuing any HTTP request if neither an active target nor a
+    /// non-empty `job_url` is configured.
     #[allow(dead_code)]
     pub async fn cancel_build(&self, build_number: Option<u32>) -> Result<(), anyhow::Error> {
         let target = self.snapshot_active_target();
@@ -349,12 +369,10 @@ impl JenkinsClient {
                 StopAttempt::Failed => Err(anyhow!("Failed to cancel build")),
             };
         }
-        let api_url = match &self.job_url {
-            Some(url) => match build_number {
-                Some(number) => format_url(&format!("{}/{}/stop", url, number)),
-                _ => format_url(&format!("{}/lastBuild/stop", url)),
-            },
-            None => return Ok(()),
+        let job_url = self.configured_job_url("cancel build")?;
+        let api_url = match build_number {
+            Some(number) => format_url(&format!("{}/{}/stop", job_url, number)),
+            None => format_url(&format!("{}/lastBuild/stop", job_url)),
         };
         match self.post_with_crumb_retry(&api_url, None).await {
             Ok(_) => Ok(()),
