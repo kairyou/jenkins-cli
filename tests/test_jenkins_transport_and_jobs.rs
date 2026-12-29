@@ -596,6 +596,77 @@ async fn post_403_crumb_refresh_propagates_invalid_crumb_json_without_retrying_p
 }
 
 #[tokio::test]
+async fn post_401_refresh_then_403_fetches_crumb_and_succeeds() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"),
+        ),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/buildWithParameters",
+            MockResponse::status("401 Unauthorized", "expired"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "POST",
+            "/auth/refresh",
+            MockResponse::ok("").with_header("Set-Cookie", "session=2; Path=/; HttpOnly"),
+        )
+        .expect_header("Cookie", "session=1"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/buildWithParameters",
+            MockResponse::status("403 Forbidden", "missing crumb"),
+        )
+        .expect_header("Cookie", "session=2"),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-2"}"#),
+        )
+        .expect_header("Cookie", "session=2"),
+        ExpectedExchange::new(
+            "POST",
+            "/job/demo/buildWithParameters",
+            MockResponse::created("/queue/item/101/"),
+        )
+        .expect_header("Cookie", "session=2")
+        .expect_header("Jenkins-Crumb", "crumb-2"),
+    ])
+    .await;
+
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{}/auth/refresh", server.url()),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
+    let params = HashMap::from([(
+        "BRANCH".to_string(),
+        ParamInfo {
+            value: "release".to_string(),
+            r#type: ParamType::String,
+        },
+    )]);
+
+    let location = client
+        .trigger_build(&format!("{}/job/demo", server.url()), params)
+        .await
+        .unwrap();
+    assert_eq!(location, "/queue/item/101/");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[3].header("jenkins-crumb"), None);
+    assert_eq!(requests[5].header("jenkins-crumb"), Some("crumb-2"));
+    for idx in [1, 3, 5] {
+        assert_eq!(requests[idx].body, "BRANCH=release");
+    }
+}
+
+#[tokio::test]
 async fn post_500_does_not_retry_or_refresh() {
     let server = ScriptedJenkinsServer::start(vec![
         ExpectedExchange::new(
@@ -627,4 +698,275 @@ async fn post_500_does_not_retry_or_refresh() {
 
     let requests = server.finish().await;
     assert_eq!(requests.len(), 2);
+}
+
+#[tokio::test]
+async fn post_401_refresh_then_302_does_not_follow_or_duplicate_trigger_build() {
+    for redirect_location in [
+        "/item-page",
+        "/job/demo/buildWithParameters?view=result",
+        "/job/demo/buildWithParameters",
+    ] {
+        let mut server = MockJenkinsServer::start().await;
+        let base_url = server.url().to_string();
+        let refresh_config = CookieRefreshConfig {
+            url: format!("{base_url}/auth/refresh"),
+            method: "POST".to_string(),
+            ..Default::default()
+        };
+        let client = JenkinsClient::new(&base_url, None, None, Some(refresh_config), None);
+        let job_url = format!("{base_url}/job/demo");
+        let params = HashMap::from([(
+            "BRANCH".to_string(),
+            ParamInfo {
+                value: "main".to_string(),
+                r#type: ParamType::String,
+            },
+        )]);
+
+        let mut trigger_task = tokio::spawn(async move { client.trigger_build(&job_url, params).await });
+
+        // 1. Initial cookie refresh -> session=1
+        let r1 = server.next_request().await;
+        assert_eq!(r1.method, "POST");
+        assert_eq!(r1.path, "/auth/refresh");
+        r1.respond(MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"));
+
+        // 2. First POST -> 401 Unauthorized
+        let r2 = server.next_request().await;
+        assert_eq!(r2.method, "POST");
+        assert_eq!(r2.path, "/job/demo/buildWithParameters");
+        assert_eq!(r2.header("cookie"), Some("session=1"));
+        assert_eq!(r2.body, "BRANCH=main");
+        r2.respond(MockResponse::status("401 Unauthorized", "expired"));
+
+        // 3. Reactive cookie refresh -> session=2
+        let r3 = server.next_request().await;
+        assert_eq!(r3.method, "POST");
+        assert_eq!(r3.path, "/auth/refresh");
+        assert_eq!(r3.header("cookie"), Some("session=1"));
+        r3.respond(MockResponse::ok("").with_header("Set-Cookie", "session=2; Path=/; HttpOnly"));
+
+        // 4. Second POST accepted with 302 redirect (other path, query variant, or exact same URL)
+        let r4 = server.next_request().await;
+        assert_eq!(r4.method, "POST");
+        assert_eq!(r4.path, "/job/demo/buildWithParameters");
+        assert_eq!(r4.header("cookie"), Some("session=2"));
+        assert_eq!(r4.body, "BRANCH=main");
+        r4.respond(MockResponse::redirect(redirect_location));
+
+        // Client must fail on 302 without following GET, fetching crumb, or sending another POST.
+        tokio::select! {
+            res = &mut trigger_task => {
+                let err = res.unwrap().expect_err("302 from trigger_build should fail without retry");
+                assert!(
+                    err.to_string().contains("302"),
+                    "unexpected error for redirect '{redirect_location}': {err}"
+                );
+            }
+            unexpected = server.next_request_within(Duration::from_secs(2)) => {
+                panic!(
+                    "unexpected extra request after accepted 302 build ({redirect_location}): {}",
+                    unexpected.request_line
+                );
+            }
+        }
+        server.expect_no_request(Duration::from_millis(80)).await;
+    }
+}
+
+#[tokio::test]
+async fn post_302_on_first_attempt_does_not_follow_or_duplicate_trigger_build() {
+    let mut server = MockJenkinsServer::start().await;
+    let base_url = server.url().to_string();
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{base_url}/auth/refresh"),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(&base_url, None, None, Some(refresh_config), None);
+    let job_url = format!("{base_url}/job/demo");
+    let params = HashMap::from([(
+        "BRANCH".to_string(),
+        ParamInfo {
+            value: "main".to_string(),
+            r#type: ParamType::String,
+        },
+    )]);
+
+    let mut trigger_task = tokio::spawn(async move { client.trigger_build(&job_url, params).await });
+
+    let r1 = server.next_request().await;
+    assert_eq!(r1.method, "POST");
+    assert_eq!(r1.path, "/auth/refresh");
+    r1.respond(MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"));
+
+    let r2 = server.next_request().await;
+    assert_eq!(r2.method, "POST");
+    assert_eq!(r2.path, "/job/demo/buildWithParameters");
+    r2.respond(MockResponse::redirect("/job/demo/buildWithParameters"));
+
+    tokio::select! {
+        res = &mut trigger_task => {
+            let err = res.unwrap().expect_err("302 from trigger_build should fail without retry");
+            assert!(err.to_string().contains("302"), "unexpected error: {err}");
+        }
+        unexpected = server.next_request_within(Duration::from_secs(2)) => {
+            panic!("unexpected extra request after accepted 302 build: {}", unexpected.request_line);
+        }
+    }
+    server.expect_no_request(Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn post_403_crumb_then_302_does_not_refresh_or_duplicate_trigger_build() {
+    let mut server = MockJenkinsServer::start().await;
+    let base_url = server.url().to_string();
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{base_url}/auth/refresh"),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let client = JenkinsClient::new(&base_url, None, None, Some(refresh_config), None);
+    let job_url = format!("{base_url}/job/demo");
+    let params = HashMap::from([(
+        "BRANCH".to_string(),
+        ParamInfo {
+            value: "main".to_string(),
+            r#type: ParamType::String,
+        },
+    )]);
+
+    let mut trigger_task = tokio::spawn(async move { client.trigger_build(&job_url, params).await });
+
+    let r1 = server.next_request().await;
+    assert_eq!(r1.method, "POST");
+    assert_eq!(r1.path, "/auth/refresh");
+    r1.respond(MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"));
+
+    let r2 = server.next_request().await;
+    assert_eq!(r2.method, "POST");
+    assert_eq!(r2.path, "/job/demo/buildWithParameters");
+    r2.respond(MockResponse::status("403 Forbidden", "missing crumb"));
+
+    let r3 = server.next_request().await;
+    assert_eq!(r3.method, "GET");
+    assert_eq!(r3.path, "/crumbIssuer/api/json");
+    r3.respond(MockResponse::ok(
+        r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-1"}"#,
+    ));
+
+    let r4 = server.next_request().await;
+    assert_eq!(r4.method, "POST");
+    assert_eq!(r4.path, "/job/demo/buildWithParameters");
+    assert_eq!(r4.header("jenkins-crumb"), Some("crumb-1"));
+    r4.respond(MockResponse::redirect("/job/demo/buildWithParameters?view=result"));
+
+    tokio::select! {
+        res = &mut trigger_task => {
+            let err = res.unwrap().expect_err("302 from trigger_build should fail without retry");
+            assert!(err.to_string().contains("302"), "unexpected error: {err}");
+        }
+        unexpected = server.next_request_within(Duration::from_secs(2)) => {
+            panic!("unexpected extra request after accepted 302 build: {}", unexpected.request_line);
+        }
+    }
+    server.expect_no_request(Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn build_stop_401_refresh_then_302_to_403_does_not_fetch_crumb_or_duplicate_stop() {
+    let mut server = MockJenkinsServer::start().await;
+    let base_url = server.url().to_string();
+    let refresh_config = CookieRefreshConfig {
+        url: format!("{base_url}/auth/refresh"),
+        method: "POST".to_string(),
+        ..Default::default()
+    };
+    let mut client = JenkinsClient::new(&base_url, None, None, Some(refresh_config), None);
+    client.job_url = Some(format!("{base_url}/job/demo"));
+
+    let mut cancel_task = tokio::spawn(async move { client.cancel_build(Some(11)).await });
+
+    // 1. Initial refresh -> session=1
+    let r1 = server.next_request().await;
+    assert_eq!(r1.method, "POST");
+    assert_eq!(r1.path, "/auth/refresh");
+    r1.respond(MockResponse::ok("").with_header("Set-Cookie", "session=1; Path=/; HttpOnly"));
+
+    // 2. First POST /stop -> 401
+    let r2 = server.next_request().await;
+    assert_eq!(r2.method, "POST");
+    assert_eq!(r2.path, "/job/demo/11/stop");
+    r2.respond(MockResponse::status("401 Unauthorized", "expired"));
+
+    // 3. Reactive refresh -> session=2
+    let r3 = server.next_request().await;
+    assert_eq!(r3.method, "POST");
+    assert_eq!(r3.path, "/auth/refresh");
+    r3.respond(MockResponse::ok("").with_header("Set-Cookie", "session=2; Path=/; HttpOnly"));
+
+    // 4. Second POST /stop accepted with 302 -> /job/demo/11/
+    let r4 = server.next_request().await;
+    assert_eq!(r4.method, "POST");
+    assert_eq!(r4.path, "/job/demo/11/stop");
+    assert_eq!(r4.header("cookie"), Some("session=2"));
+    r4.respond(MockResponse::redirect("/job/demo/11/"));
+
+    // 5. Redirected GET /job/demo/11/ returns 403 Forbidden
+    let r5 = server.next_request().await;
+    assert_eq!(r5.method, "GET");
+    assert_eq!(r5.path, "/job/demo/11/");
+    r5.respond(MockResponse::status("403 Forbidden", "view forbidden"));
+
+    // Must not mistake the redirected GET 403 for a direct POST /stop 403.
+    tokio::select! {
+        res = &mut cancel_task => {
+            let err = res.unwrap().expect_err("redirected GET 403 should return error");
+            assert!(err.to_string().contains("403"), "unexpected error: {err}");
+        }
+        unexpected = server.next_request_within(Duration::from_secs(2)) => {
+            panic!("unexpected extra request after accepted 302 stop: {}", unexpected.request_line);
+        }
+    }
+    server.expect_no_request(Duration::from_millis(80)).await;
+}
+
+#[tokio::test]
+async fn post_direct_403_on_encoded_job_path_still_retries_with_crumb() {
+    let server = ScriptedJenkinsServer::start(vec![
+        ExpectedExchange::new(
+            "POST",
+            "/job/team%20a/job/%E5%8F%91%E5%B8%83/buildWithParameters",
+            MockResponse::status("403 Forbidden", "missing crumb"),
+        ),
+        ExpectedExchange::new(
+            "GET",
+            "/crumbIssuer/api/json",
+            MockResponse::ok(r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-enc"}"#),
+        ),
+        ExpectedExchange::new(
+            "POST",
+            "/job/team%20a/job/%E5%8F%91%E5%B8%83/buildWithParameters",
+            MockResponse::created("/queue/item/123/"),
+        )
+        .expect_header("Jenkins-Crumb", "crumb-enc"),
+    ])
+    .await;
+
+    let client = JenkinsClient::new(server.url(), None, None, None, None);
+    let job_url = format!("{}/job/team a/job/发布", server.url());
+    let params = HashMap::from([(
+        "BRANCH".to_string(),
+        ParamInfo {
+            value: "main".to_string(),
+            r#type: ParamType::String,
+        },
+    )]);
+
+    let location = client.trigger_build(&job_url, params).await.unwrap();
+    assert_eq!(location, "/queue/item/123/");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
 }

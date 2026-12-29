@@ -147,7 +147,10 @@ impl JenkinsClient {
             }
         ));
 
-        let response = self.post_with_crumb_retry(&url, Some(&params)).await?;
+        // Do not follow redirects when triggering a build: Jenkins returns 201 Created with a
+        // Location header for the queue item, and following a 302 into a 401/403 landing page
+        // (even a same-URL redirect) must never trigger a duplicate build submission.
+        let response = self.post_with_crumb_retry_no_redirect(&url, Some(&params)).await?;
         // queue URL, e.g. http://jenkins_url/queue/item/1/
         let queue_location = response
             .headers()

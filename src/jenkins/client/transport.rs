@@ -154,6 +154,18 @@ impl JenkinsClient {
         }
     }
 
+    fn direct_auth_failure_status(url: &str, response: &reqwest::Response) -> Option<StatusCode> {
+        // Only treat 401/403 as a retryable POST rejection when the final URL matches the requested URL.
+        // URL comparison rules out redirects to a different URL; same-URL redirects are prevented on
+        // trigger_build and queue cancel via `no_redirect_client`.
+        let status = match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => response.status(),
+            _ => return None,
+        };
+        let request_url = reqwest::Url::parse(url).ok()?;
+        (response.url() == &request_url).then_some(status)
+    }
+
     async fn send_post_once(
         &self,
         http_client: &reqwest::Client,
@@ -174,6 +186,35 @@ impl JenkinsClient {
         }
     }
 
+    async fn post_after_cookie_refresh(
+        &self,
+        http_client: &reqwest::Client,
+        url: &str,
+        form: Option<&HashMap<String, String>>,
+        fetch_crumb_first: bool,
+    ) -> Result<reqwest::Response, anyhow::Error> {
+        if fetch_crumb_first {
+            // Re-fetch crumb for the refreshed session; never reuse a pre-refresh crumb.
+            // If no crumb is returned (Ok(None)), retry once without a crumb header.
+            let extra = self.try_get_crumb().await?.map(|(field, crumb)| {
+                let mut headers = HashMap::new();
+                headers.insert(field, crumb);
+                headers
+            });
+            return self.send_post_once(http_client, url, form, extra).await;
+        }
+
+        let retry = self.send_post_once(http_client, url, form, None).await?;
+        if Self::direct_auth_failure_status(url, &retry) == Some(StatusCode::FORBIDDEN) {
+            if let Some((field, crumb)) = self.try_get_crumb().await? {
+                let mut extra = HashMap::new();
+                extra.insert(field, crumb);
+                return self.send_post_once(http_client, url, form, Some(extra)).await;
+            }
+        }
+        Ok(retry)
+    }
+
     async fn post_with_crumb_retry_with_client(
         &self,
         http_client: &reqwest::Client,
@@ -184,33 +225,25 @@ impl JenkinsClient {
         self.ensure_cookie_refresh_once().await?;
         let response = self.send_post_once(http_client, url, form, None).await?;
 
-        match response.status() {
-            StatusCode::UNAUTHORIZED => {
+        match Self::direct_auth_failure_status(url, &response) {
+            Some(StatusCode::UNAUTHORIZED) => {
                 if self.refresh_cookie().await? {
-                    return self.send_post_once(http_client, url, form, None).await;
+                    return self.post_after_cookie_refresh(http_client, url, form, false).await;
                 }
                 Ok(response)
             }
-            StatusCode::FORBIDDEN => {
+            Some(StatusCode::FORBIDDEN) => {
                 if let Some((field, crumb)) = self.try_get_crumb().await? {
                     let mut extra = HashMap::new();
                     extra.insert(field, crumb);
                     let retry = self.send_post_once(http_client, url, form, Some(extra)).await?;
-                    if (retry.status() == StatusCode::UNAUTHORIZED || retry.status() == StatusCode::FORBIDDEN)
-                        && self.refresh_cookie().await?
-                    {
-                        // Re-fetch crumb for the refreshed session; never reuse a pre-refresh crumb.
-                        let extra = self.try_get_crumb().await?.map(|(field, crumb)| {
-                            let mut headers = HashMap::new();
-                            headers.insert(field, crumb);
-                            headers
-                        });
-                        return self.send_post_once(http_client, url, form, extra).await;
+                    if Self::direct_auth_failure_status(url, &retry).is_some() && self.refresh_cookie().await? {
+                        return self.post_after_cookie_refresh(http_client, url, form, true).await;
                     }
                     Ok(retry)
                 } else {
                     if self.refresh_cookie().await? {
-                        return self.send_post_once(http_client, url, form, None).await;
+                        return self.post_after_cookie_refresh(http_client, url, form, false).await;
                     }
                     Ok(response)
                 }
@@ -226,6 +259,15 @@ impl JenkinsClient {
     ) -> Result<reqwest::Response, anyhow::Error> {
         self.post_with_crumb_retry_with_client(&self.no_redirect_client, url, form)
             .await
+    }
+
+    pub(super) async fn post_with_crumb_retry_no_redirect(
+        &self,
+        url: &str,
+        form: Option<&HashMap<String, String>>,
+    ) -> Result<reqwest::Response, anyhow::Error> {
+        let response = self.post_with_crumb_retry_no_redirect_raw(url, form).await?;
+        self.handle_response(Ok(response)).await
     }
 
     pub(super) async fn post_with_crumb_retry_raw(
