@@ -1,10 +1,15 @@
-use super::{build_matches_upstream, BuildIdentity};
+use super::downstream::{build_matches_upstream, BuildIdentity, DownstreamBuild};
+use super::url::{build_relative_url_to_job_url, extract_queue_item_id};
+use crate::jenkins::console_html::DownstreamJobLink;
+use crate::jenkins::Event;
 use crate::test_support::fixtures::{
     BUILDS_EMPTY_JSON, BUILD_11_API_PATH, BUILD_11_RUNNING_JSON, BUILD_11_STOP_PATH, QUEUE_99_API_PATH,
     QUEUE_99_CANCEL_PATH, QUEUE_99_EXECUTABLE_11_JSON, QUEUE_99_JSON,
 };
 use crate::test_support::mock_jenkins::{ExpectedExchange, MockJenkinsServer, MockResponse, ScriptedJenkinsServer};
 use serde_json::json;
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 #[test]
 fn build_matches_upstream_by_number_and_url() {
@@ -53,7 +58,7 @@ fn build_does_not_match_different_upstream() {
 #[test]
 fn converts_build_relative_url_to_job_url() {
     assert_eq!(
-        super::build_relative_url_to_job_url("job/forder-test/job/main/123/", 123),
+        build_relative_url_to_job_url("job/forder-test/job/main/123/", 123),
         "job/forder-test/job/main"
     );
 }
@@ -62,30 +67,30 @@ fn converts_build_relative_url_to_job_url() {
 fn extracts_queue_item_id_from_queue_urls() {
     let base = Some("https://ci.example.org/jenkins");
     assert_eq!(
-        super::extract_queue_item_id("http://jenkins.example.com/queue/item/99/", base),
+        extract_queue_item_id("http://jenkins.example.com/queue/item/99/", base),
         Some(99)
     );
     assert_eq!(
-        super::extract_queue_item_id("https://ci.example.org/jenkins/queue/item/12345", base),
+        extract_queue_item_id("https://ci.example.org/jenkins/queue/item/12345", base),
         Some(12345)
     );
-    assert_eq!(super::extract_queue_item_id("/jenkins/queue/item/42/", base), Some(42));
-    assert_eq!(super::extract_queue_item_id("/queue/item/42/?foo=bar", base), Some(42));
-    assert_eq!(super::extract_queue_item_id("queue/item/42/", base), Some(42));
+    assert_eq!(extract_queue_item_id("/jenkins/queue/item/42/", base), Some(42));
+    assert_eq!(extract_queue_item_id("/queue/item/42/?foo=bar", base), Some(42));
+    assert_eq!(extract_queue_item_id("queue/item/42/", base), Some(42));
     assert_eq!(
-        super::extract_queue_item_id("http://internal-host:8080/queue/item/7/?x=1#frag", base),
+        extract_queue_item_id("http://internal-host:8080/queue/item/7/?x=1#frag", base),
         Some(7)
     );
     assert_eq!(
-        super::extract_queue_item_id("http://jenkins.example.com/queue/item/abc/", base),
+        extract_queue_item_id("http://jenkins.example.com/queue/item/abc/", base),
         None
     );
     assert_eq!(
-        super::extract_queue_item_id("http://jenkins.example.com/queue/item/42/extra", base),
+        extract_queue_item_id("http://jenkins.example.com/queue/item/42/extra", base),
         None
     );
     assert_eq!(
-        super::extract_queue_item_id("http://jenkins.example.com/job/demo/1", base),
+        extract_queue_item_id("http://jenkins.example.com/job/demo/1", base),
         None
     );
 }
@@ -102,7 +107,7 @@ fn builds_queue_urls_with_context_path_and_never_leaks_foreign_host() {
         "queue/item/42/",
         "queue/item/42",
     ] {
-        let queue_id = super::extract_queue_item_id(location, Some(&client.base_url)).unwrap();
+        let queue_id = extract_queue_item_id(location, Some(&client.base_url)).unwrap();
         assert_eq!(queue_id, 42);
         assert_eq!(
             client.queue_item_api_url(queue_id).unwrap(),
