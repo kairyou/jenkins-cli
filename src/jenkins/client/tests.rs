@@ -124,24 +124,32 @@ fn builds_queue_urls_with_context_path_and_never_leaks_foreign_host() {
 fn resolves_configured_urls_without_duplicating_context_path_or_foreign_origin() {
     let client = super::JenkinsClient::new("https://ci.example.org/jenkins", None, None, None, None);
     assert_eq!(
-        client.absolute_jenkins_url("/jenkins/job/demo/11/"),
-        "https://ci.example.org/jenkins/job/demo/11/"
+        client.resolve_configured_url("/jenkins/job/demo/11/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/demo/11/")
     );
     assert_eq!(
-        client.absolute_jenkins_url("/job/demo/11/"),
-        "https://ci.example.org/jenkins/job/demo/11/"
+        client.resolve_configured_url("/job/demo/11/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/demo/11/")
     );
     assert_eq!(
-        client.absolute_jenkins_url("job/demo/11/"),
-        "https://ci.example.org/jenkins/job/demo/11/"
+        client.resolve_configured_url("job/demo/11/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/demo/11/")
     );
     assert_eq!(
-        client.absolute_jenkins_url("http://internal-jenkins:8080/jenkins/job/demo/11/"),
-        "https://ci.example.org/jenkins/job/demo/11/"
+        client.resolve_configured_url("jenkins/job/demo/11/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/demo/11/")
     );
     assert_eq!(
-        client.absolute_jenkins_url("http://internal-jenkins:8080/job/demo/11/"),
-        "https://ci.example.org/jenkins/job/demo/11/"
+        client
+            .resolve_configured_url("http://internal-jenkins:8080/jenkins/job/demo/11/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/demo/11/")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_url("http://internal-jenkins:8080/job/demo/11/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/demo/11/")
     );
 }
 
@@ -795,4 +803,139 @@ fn context_path_upstream_matching_respects_prefix_boundaries_folders_and_encodin
         root_client.upstream_job_path_from_build("https://ci.example.org/job/folder/job/top/7/", None, 7),
         "job/folder/job/top"
     );
+}
+
+#[test]
+fn downstream_job_and_build_url_resolution_enforces_configured_origin_and_validates_paths() {
+    use super::JenkinsClient;
+
+    let client = JenkinsClient::new("https://ci.example.org/jenkins", None, None, None, None);
+
+    assert_eq!(
+        client.resolve_configured_job_url("/jenkins/job/child/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/child")
+    );
+    assert_eq!(
+        client.resolve_configured_job_url("/job/child/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/child")
+    );
+    assert_eq!(
+        client.resolve_configured_job_url("job/child/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/child")
+    );
+    assert_eq!(
+        client.resolve_configured_job_url("jenkins/job/child/").as_deref(),
+        Some("https://ci.example.org/jenkins/job/child")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_job_url("jenkins/job/folder/job/child/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/folder/job/child")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_job_url("/jenkins/view/Release/job/folder/view/Sub/job/child/?x=1#top")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/folder/job/child")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_job_url("/jenkins/job/view/job/jenkins/job/child/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/view/job/jenkins/job/child")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_job_url("http://internal:8080/jenkins/job/child/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/child")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_job_url("http://internal:8080/job/child/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/child")
+    );
+    assert_eq!(
+        client
+            .resolve_configured_job_url("/jenkins/job/team%20a/job/%E5%8F%91%E5%B8%83/")
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/team%20a/job/%E5%8F%91%E5%B8%83")
+    );
+
+    // Under `/job/team`, relative `job/team/job/child/` must retain the `team` folder hierarchy.
+    let job_team_client = JenkinsClient::new("https://ci.example.org/job/team", None, None, None, None);
+    assert_eq!(
+        job_team_client.resolve_configured_job_url("job/child/").as_deref(),
+        Some("https://ci.example.org/job/team/job/child")
+    );
+    assert_eq!(
+        job_team_client
+            .resolve_configured_job_url("job/team/job/child/")
+            .as_deref(),
+        Some("https://ci.example.org/job/team/job/team/job/child")
+    );
+
+    // Reject wrong prefixes, unconfirmed different proxy prefixes, traversal, and non-job paths.
+    for rejected in [
+        "/jenkins2/job/child/",
+        "http://internal:8080/internal-ci/job/child/",
+        "/job/child/../../admin/",
+        "/jenkins/view/Release/",
+        "/jenkins/job/child/23/",
+    ] {
+        assert_eq!(
+            client.resolve_configured_job_url(rejected),
+            None,
+            "expected downstream job href '{rejected}' to be rejected"
+        );
+    }
+
+    let job_url = "https://ci.example.org/jenkins/job/child";
+    // Prefer resolved job_url + matched build.number over foreign/different-prefix build.url.
+    assert_eq!(
+        client
+            .resolve_downstream_build_url(
+                job_url,
+                &json!({"number": 23, "url": "http://evil.invalid:9999/internal-ci/job/child/23/"}),
+            )
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/child/23")
+    );
+    // URL-only compatibility when `number` is absent.
+    assert_eq!(
+        client
+            .resolve_downstream_build_url(job_url, &json!({"url": "http://internal:8080/jenkins/job/child/23/"}))
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/child/23")
+    );
+    assert_eq!(
+        client
+            .resolve_downstream_build_url(job_url, &json!({"url": "http://internal:8080/job/child/23/"}))
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/child/23")
+    );
+    assert_eq!(
+        client
+            .resolve_downstream_build_url(
+                job_url,
+                &json!({"url": "https://ci.example.org/jenkins/view/Release/job/child/23/"}),
+            )
+            .as_deref(),
+        Some("https://ci.example.org/jenkins/job/child/23")
+    );
+    // Reject URL-only mismatches: different job, non-numeric lastBuild, unconfirmed prefix, or missing info.
+    for bad_build in [
+        json!({"url": "https://ci.example.org/jenkins/job/other/23/"}),
+        json!({"url": "https://ci.example.org/jenkins/job/child/lastBuild/"}),
+        json!({"url": "http://internal:8080/internal-ci/job/child/23/"}),
+        json!({}),
+    ] {
+        assert_eq!(
+            client.resolve_downstream_build_url(job_url, &bad_build),
+            None,
+            "expected build payload {bad_build} to be rejected"
+        );
+    }
 }

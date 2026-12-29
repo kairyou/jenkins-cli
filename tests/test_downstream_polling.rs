@@ -390,3 +390,346 @@ async fn poll_build_status_advances_progressive_html_offset_and_keeps_offset_on_
     let seen = server.finish().await;
     assert_eq!(seen.len(), 8);
 }
+
+#[tokio::test]
+async fn poll_build_status_follows_downstream_under_context_path_and_rebases_foreign_build_url() {
+    let mut server = MockJenkinsServer::start().await;
+    let base_url = format!("{}/jenkins", server.url());
+    let client = follow_downstream_client(&base_url);
+    let encoded_top = "job/team%20a/job/%E5%8F%91%E5%B8%83";
+    let root_url = format!("{base_url}/{encoded_top}/11");
+    let (_tx, mut rx) = mpsc::channel(8);
+
+    let polling = tokio::spawn(async move { client.poll_build_status(&root_url, &mut rx).await });
+
+    let server_task = async {
+        // Upstream identity returns a reverse-proxy internal URL with foreign host and different prefix.
+        expect_get(
+            &mut server,
+            &format!("/jenkins/{encoded_top}/11/api/json?tree=number,url"),
+        )
+        .await
+        .respond_ok(
+            json!({
+                "number": 11,
+                "url": format!("http://internal-jenkins.invalid:8080/internal-ci/{encoded_top}/11/")
+            })
+            .to_string(),
+        );
+
+        expect_get(&mut server, &format!("/jenkins/{encoded_top}/11/api/json"))
+            .await
+            .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+
+        // Downstream console link uses a Jenkins view link under /jenkins.
+        expect_get(
+            &mut server,
+            &format!("/jenkins/{encoded_top}/11/logText/progressiveHtml?start=0"),
+        )
+        .await
+        .respond_console(
+            "<span>Scheduling project: <a href='/jenkins/view/Release/job/child/'>Child</a></span>\n",
+            80,
+        );
+
+        // Lookup must resolve to canonical /jenkins/job/child and strictly match full encoded job path + number 11.
+        let req = server.next_request().await;
+        assert_eq!(req.method, "GET");
+        assert!(
+            req.path.starts_with("/jenkins/job/child/api/json?tree=builds"),
+            "unexpected lookup path: {}",
+            req.path
+        );
+        req.respond_ok(
+            json!({
+                "builds": [
+                    {
+                        "number": 21,
+                        "url": "http://foreign-host.invalid:9999/internal-ci/job/child/21/",
+                        "building": false,
+                        "result": "SUCCESS",
+                        "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/other/job/%E5%8F%91%E5%B8%83/"}]}]
+                    },
+                    {
+                        "number": 22,
+                        "url": "http://foreign-host.invalid:9999/internal-ci/job/child/22/",
+                        "building": false,
+                        "result": "SUCCESS",
+                        "actions": [{"causes": [{"upstreamBuild": 12, "upstreamUrl": format!("{encoded_top}/")}]}]
+                    },
+                    {
+                        "number": 23,
+                        "url": "http://foreign-host.invalid:9999/internal-ci/job/child/23/",
+                        "building": false,
+                        "result": "SUCCESS",
+                        "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": format!("{encoded_top}/")}]}]
+                    }
+                ]
+            })
+            .to_string(),
+        );
+
+        // Downstream build #23 must be polled on the configured origin and /jenkins context path.
+        expect_get(&mut server, "/jenkins/job/child/23/api/json?tree=number,url")
+            .await
+            .respond_ok(
+                json!({
+                    "number": 23,
+                    "url": "http://foreign-host.invalid:9999/internal-ci/job/child/23/"
+                })
+                .to_string(),
+            );
+        expect_get(&mut server, "/jenkins/job/child/23/api/json")
+            .await
+            .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+        expect_get(&mut server, "/jenkins/job/child/23/logText/progressiveHtml?start=0")
+            .await
+            .respond_console("child ok\n", 9);
+    };
+
+    let (poll_res, ()) = timeout(Duration::from_secs(6), async { tokio::join!(polling, server_task) })
+        .await
+        .expect("context-path downstream polling timed out");
+    poll_res.unwrap().unwrap();
+    server.expect_no_request(Duration::from_millis(120)).await;
+}
+
+#[tokio::test]
+async fn poll_build_status_downstream_cancel_under_context_path_uses_configured_origin() {
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    let mut server = MockJenkinsServer::start().await;
+    let base_url = format!("{}/jenkins", server.url());
+    let client = Arc::new(follow_downstream_client(&base_url));
+    let root_url = format!("{base_url}/job/top/11");
+    let (tx, mut rx) = mpsc::channel(8);
+
+    let polling_client = client.clone();
+    let polling = tokio::spawn(async move { polling_client.poll_build_status(&root_url, &mut rx).await });
+
+    let cancel_client = client.clone();
+    let server_task = async {
+        expect_get(&mut server, "/jenkins/job/top/11/api/json?tree=number,url")
+            .await
+            .respond_ok(json!({ "number": 11, "url": format!("{base_url}/job/top/11/") }).to_string());
+        expect_get(&mut server, "/jenkins/job/top/11/api/json")
+            .await
+            .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+        expect_get(&mut server, "/jenkins/job/top/11/logText/progressiveHtml?start=0")
+            .await
+            .respond_console(
+                "<span>Scheduling project: <a href='/jenkins/job/child/'>Child</a></span>\n",
+                72,
+            );
+
+        let req = server.next_request().await;
+        assert_eq!(req.method, "GET");
+        assert!(req.path.starts_with("/jenkins/job/child/api/json?tree=builds"));
+        req.respond_ok(
+            json!({
+                "builds": [{
+                    "number": 23,
+                    "url": "http://foreign-host.invalid:9999/job/child/23/",
+                    "building": true,
+                    "result": null,
+                    "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/top/"}]}]
+                }]
+            })
+            .to_string(),
+        );
+
+        // Enter downstream build #23 and pause polling while running.
+        expect_get(&mut server, "/jenkins/job/child/23/api/json?tree=number,url")
+            .await
+            .respond_ok(json!({ "number": 23, "url": "http://foreign-host.invalid:9999/job/child/23/" }).to_string());
+        expect_get(&mut server, "/jenkins/job/child/23/api/json")
+            .await
+            .respond_ok(r#"{"building":true}"#);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(Event::StopSpinner(ack_tx)).await.unwrap();
+        expect_get(&mut server, "/jenkins/job/child/23/logText/progressiveHtml?start=0")
+            .await
+            .respond_console("child running...\n", 17);
+        timeout(Duration::from_secs(2), ack_rx).await.unwrap().unwrap();
+
+        // Cancel active target: stop POST must target configured origin and /jenkins context path.
+        let cancel_handle = tokio::spawn(async move { cancel_client.cancel_build(None).await });
+        let stop_req = server.next_request().await;
+        assert_eq!(stop_req.method, "POST");
+        assert_eq!(stop_req.path, "/jenkins/job/child/23/stop");
+        stop_req.respond_ok("");
+        timeout(Duration::from_secs(2), cancel_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        tx.send(Event::CancelPolling).await.unwrap();
+    };
+
+    let (poll_res, ()) = timeout(Duration::from_secs(8), async { tokio::join!(polling, server_task) })
+        .await
+        .expect("context-path downstream cancel timed out");
+    let err = poll_res.unwrap().expect_err("cancelled downstream should return error");
+    assert!(err.to_string().contains("cancelled!"), "unexpected error: {err}");
+    server.expect_no_request(Duration::from_millis(120)).await;
+}
+
+#[tokio::test]
+async fn poll_build_status_distinguishes_context_prefix_from_same_named_folder_and_handles_relative_hrefs() {
+    // 1. Base `/job/team`, upstream `/job/team/job/top/11` vs `/job/team/job/team/job/top/11`:
+    //    candidate #52 (cause=job/team/job/top/) precedes #42 (cause=job/top/).
+    for (upstream_rel, expected_build_number) in [("job/top", 42u64), ("job/team/job/top", 52u64)] {
+        let mut server = MockJenkinsServer::start().await;
+        let base_url = format!("{}/job/team", server.url());
+        let client = follow_downstream_client(&base_url);
+        let root_url = format!("{base_url}/{upstream_rel}/11");
+        let (_tx, mut rx) = mpsc::channel(8);
+
+        let polling = tokio::spawn(async move { client.poll_build_status(&root_url, &mut rx).await });
+
+        let server_task = async {
+            expect_get(
+                &mut server,
+                &format!("/job/team/{upstream_rel}/11/api/json?tree=number,url"),
+            )
+            .await
+            .respond_ok(json!({ "number": 11, "url": format!("{base_url}/{upstream_rel}/11/") }).to_string());
+            expect_get(&mut server, &format!("/job/team/{upstream_rel}/11/api/json"))
+                .await
+                .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+            // Relative `href='job/stage/'` (no leading slash) must be extracted and resolved cleanly.
+            expect_get(
+                &mut server,
+                &format!("/job/team/{upstream_rel}/11/logText/progressiveHtml?start=0"),
+            )
+            .await
+            .respond_console("<span>Scheduling project: <a href='job/stage/'>Stage</a></span>\n", 64);
+
+            let req = server.next_request().await;
+            assert_eq!(req.method, "GET");
+            assert!(
+                req.path.starts_with("/job/team/job/stage/api/json?tree=builds"),
+                "unexpected lookup path: {}",
+                req.path
+            );
+            req.respond_ok(
+                json!({
+                    "builds": [
+                        {
+                            "number": 52,
+                            "url": format!("{base_url}/job/stage/52/"),
+                            "building": false,
+                            "result": "SUCCESS",
+                            "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/team/job/top/"}]}]
+                        },
+                        {
+                            "number": 42,
+                            "url": format!("{base_url}/job/stage/42/"),
+                            "building": false,
+                            "result": "SUCCESS",
+                            "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/top/"}]}]
+                        }
+                    ]
+                })
+                .to_string(),
+            );
+
+            expect_get(
+                &mut server,
+                &format!("/job/team/job/stage/{expected_build_number}/api/json?tree=number,url"),
+            )
+            .await
+            .respond_ok(
+                json!({
+                    "number": expected_build_number,
+                    "url": format!("{base_url}/job/stage/{expected_build_number}/")
+                })
+                .to_string(),
+            );
+            expect_get(
+                &mut server,
+                &format!("/job/team/job/stage/{expected_build_number}/api/json"),
+            )
+            .await
+            .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+            expect_get(
+                &mut server,
+                &format!("/job/team/job/stage/{expected_build_number}/logText/progressiveHtml?start=0"),
+            )
+            .await
+            .respond_console("stage ok\n", 9);
+        };
+
+        let (poll_res, ()) = timeout(Duration::from_secs(6), async { tokio::join!(polling, server_task) })
+            .await
+            .expect("job/team folder collision test timed out");
+        poll_res.unwrap().unwrap();
+        server.expect_no_request(Duration::from_millis(120)).await;
+    }
+
+    // 2. Context-prefixed relative `href='jenkins/job/folder/job/stage/'` under `/jenkins`
+    //    must not duplicate `/jenkins/jenkins/`.
+    let mut server = MockJenkinsServer::start().await;
+    let base_url = format!("{}/jenkins", server.url());
+    let client = follow_downstream_client(&base_url);
+    let root_url = format!("{base_url}/job/top/11");
+    let (_tx, mut rx) = mpsc::channel(8);
+
+    let polling = tokio::spawn(async move { client.poll_build_status(&root_url, &mut rx).await });
+    let server_task = async {
+        expect_get(&mut server, "/jenkins/job/top/11/api/json?tree=number,url")
+            .await
+            .respond_ok(json!({ "number": 11, "url": format!("{base_url}/job/top/11/") }).to_string());
+        expect_get(&mut server, "/jenkins/job/top/11/api/json")
+            .await
+            .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+        expect_get(&mut server, "/jenkins/job/top/11/logText/progressiveHtml?start=0")
+            .await
+            .respond_console(
+                "<span>Scheduling project: <a href='jenkins/job/folder/job/stage/'>Folder Stage</a></span>\n",
+                88,
+            );
+
+        let req = server.next_request().await;
+        assert_eq!(req.method, "GET");
+        assert!(
+            req.path
+                .starts_with("/jenkins/job/folder/job/stage/api/json?tree=builds"),
+            "unexpected lookup path: {}",
+            req.path
+        );
+        req.respond_ok(
+            json!({
+                "builds": [{
+                    "number": 7,
+                    "url": format!("{base_url}/job/folder/job/stage/7/"),
+                    "building": false,
+                    "result": "SUCCESS",
+                    "actions": [{"causes": [{"upstreamBuild": 11, "upstreamUrl": "job/top/"}]}]
+                }]
+            })
+            .to_string(),
+        );
+
+        expect_get(&mut server, "/jenkins/job/folder/job/stage/7/api/json?tree=number,url")
+            .await
+            .respond_ok(json!({ "number": 7, "url": format!("{base_url}/job/folder/job/stage/7/") }).to_string());
+        expect_get(&mut server, "/jenkins/job/folder/job/stage/7/api/json")
+            .await
+            .respond_ok(r#"{"building":false,"result":"SUCCESS"}"#);
+        expect_get(
+            &mut server,
+            "/jenkins/job/folder/job/stage/7/logText/progressiveHtml?start=0",
+        )
+        .await
+        .respond_console("folder stage ok\n", 16);
+    };
+
+    let (poll_res, ()) = timeout(Duration::from_secs(6), async { tokio::join!(polling, server_task) })
+        .await
+        .expect("context-prefixed relative href test timed out");
+    poll_res.unwrap().unwrap();
+    server.expect_no_request(Duration::from_millis(120)).await;
+}

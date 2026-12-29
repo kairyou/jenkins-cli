@@ -60,7 +60,7 @@ fn collect_downstream_link(
     let Some(href) = element.value().attr("href") else {
         return;
     };
-    if !href.contains("/job/") {
+    if !(href.starts_with("job/") || href.contains("/job/")) {
         return;
     }
 
@@ -228,6 +228,28 @@ mod tests {
                 href: "/job/a&b/".to_string(),
                 label: "A & B".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn extracts_relative_and_context_prefixed_job_links_without_false_positives() {
+        let html = "\
+<span>Scheduling project: <a href='job/stage/'>Stage</a>\n</span>\
+<span>Scheduling project: <a href='jenkins/job/folder/job/stage/'>Folder Stage</a>\n</span>\
+<span>Scheduling project: <a href='myjob/stage/'>Not A Job</a>\n</span>";
+
+        assert_eq!(
+            extract_downstream_links(html),
+            vec![
+                DownstreamJobLink {
+                    href: "job/stage/".to_string(),
+                    label: "Stage".to_string(),
+                },
+                DownstreamJobLink {
+                    href: "jenkins/job/folder/job/stage/".to_string(),
+                    label: "Folder Stage".to_string(),
+                },
+            ]
         );
     }
 }
