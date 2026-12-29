@@ -28,7 +28,7 @@ use crate::{
     flow::{handle_back_and_route, RouteAction, StepTracker},
     interrupts::{handle_ctrl_c, spawn_ctrl_c_key_listener, CtrlCPhase, CTRL_C},
     jenkins::{
-        client::JenkinsClient,
+        client::{JenkinsClient, PollEndReason},
         history::{History, HistoryEntry},
         presets::{self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetStore},
         ClientConfig, Event,
@@ -629,7 +629,10 @@ async fn menu(service_step_enabled: bool, preset_arg: Option<&str>) -> bool {
             }
             Err(e) => {
                 CTRL_C.finish_polling();
-                if e.to_string().contains("cancelled!") {
+                if matches!(
+                    e.downcast_ref::<PollEndReason>(),
+                    Some(PollEndReason::CancelledByUser | PollEndReason::QueueItemCancelled)
+                ) {
                     return false;
                 }
                 panic!("Failed to poll queue item: {}", e);
@@ -660,7 +663,7 @@ async fn menu(service_step_enabled: bool, preset_arg: Option<&str>) -> bool {
         }
         Err(e) => {
             CTRL_C.finish_polling();
-            if e.to_string().contains("cancelled!") {
+            if matches!(e.downcast_ref::<PollEndReason>(), Some(PollEndReason::CancelledByUser)) {
                 return false;
             }
 

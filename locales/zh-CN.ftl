@@ -18,6 +18,7 @@ cancelling-build = 正在终止构建...
 current-build-id = 当前构建ID
 build-cancelled = 构建已终止
 cancel-build-failed = 终止构建失败
+cancel-build-unconfirmed = 无法确认取消结果, 请前往 Jenkins 检查
 check-build-status-failed = 无法检查构建状态
 cancel-build-error = 取消构建失败: {$error}
 build-already-completed = 构建已完成

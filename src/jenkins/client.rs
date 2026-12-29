@@ -44,6 +44,7 @@ pub struct ClientConfig {
     // pub verify_ssl: Option<bool>,
 }
 
+#[allow(dead_code)]
 pub struct BuildStatus {
     pub building: bool,
     pub id: Option<u32>,
@@ -72,6 +73,56 @@ pub struct BranchOptionsInput<'a> {
     pub manual_input: &'a str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollEndReason {
+    CancelledByUser,
+    QueueItemCancelled,
+}
+
+impl std::fmt::Display for PollEndReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PollEndReason::CancelledByUser => write!(f, "cancelled!"),
+            PollEndReason::QueueItemCancelled => write!(f, "queue item cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for PollEndReason {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum TargetState {
+    Queued { queue_id: u64 },
+    Running { id: Option<u32> },
+    Cancelled { id: Option<u32> },
+    Completed { id: Option<u32>, result: Option<String> },
+    NotFoundNoMatchingBuild,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum TargetInspectError {
+    PermissionDenied,
+    Transient,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum StopAttempt {
+    Accepted,
+    Uncertain,
+    PermissionDenied,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActiveTarget {
+    Queue(u64),
+    Build(String),
+}
+
 /// Represents a Jenkins client.
 pub struct JenkinsClient {
     pub base_url: String,
@@ -80,8 +131,9 @@ pub struct JenkinsClient {
     cookie_refresh: Option<CookieRefreshConfig>,
     cookie_refresh_attempted: AtomicBool,
     client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
     follow_downstream: bool,
-    active_build_url: std::sync::Mutex<Option<String>>,
+    active_target: std::sync::Mutex<Option<ActiveTarget>>,
     // shared states
     pub job_url: Option<String>, // e.g. http://jenkins_url/job/job_name
 }
@@ -126,6 +178,12 @@ impl JenkinsClient {
         Ok(headers)
     }
 
+    async fn send_request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+        let response = builder.send().await?;
+        self.cookie_store.update_from_response(&response, &self.base_url);
+        Ok(response)
+    }
+
     /// Handles the response from the Jenkins server.
     ///
     /// # Arguments
@@ -139,7 +197,6 @@ impl JenkinsClient {
         match result {
             Ok(response) => {
                 let status = response.status();
-                self.cookie_store.update_from_response(&response, &self.base_url);
                 if !status.is_success() {
                     let url = response.url().to_string();
                     let error_message = match status {
@@ -202,12 +259,10 @@ impl JenkinsClient {
     async fn try_get_crumb(&self) -> Result<Option<(String, String)>, anyhow::Error> {
         let url = format_url(&format!("{}/crumbIssuer/api/json", self.base_url));
         let headers = self.build_headers(true, None)?;
-        let result = self.client.get(&url).headers(headers).send().await;
-        let response = match result {
-            Ok(response) => response,
-            Err(e) => return Err(anyhow!(e)),
-        };
-        self.cookie_store.update_from_response(&response, &self.base_url);
+        let response = self
+            .send_request(self.client.get(&url).headers(headers))
+            .await
+            .map_err(|e| anyhow!(e))?;
         if !response.status().is_success() {
             return Ok(None);
         }
@@ -220,99 +275,98 @@ impl JenkinsClient {
         }
     }
 
-    async fn post_with_crumb_retry(
+    async fn send_post_once(
         &self,
+        http_client: &reqwest::Client,
         url: &str,
         form: Option<&HashMap<String, String>>,
+        extra_headers: Option<HashMap<String, String>>,
     ) -> Result<reqwest::Response, anyhow::Error> {
-        // CSRF retry: attempt to fetch Jenkins crumb on 403 and retry once.
-        self.ensure_cookie_refresh_once().await?;
-        let headers = self.build_headers(true, None)?;
-        let builder = self.client.post(url).headers(headers);
+        let headers = self.build_headers(true, extra_headers)?;
+        let builder = http_client.post(url).headers(headers);
         let builder = if let Some(form) = form {
             builder.form(form)
         } else {
             builder
         };
-        let result = builder.send().await;
+        match self.send_request(builder).await {
+            Ok(response) => Ok(response),
+            Err(error) => self.handle_response(Err(error)).await,
+        }
+    }
 
-        match result {
-            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+    async fn post_with_crumb_retry_with_client(
+        &self,
+        http_client: &reqwest::Client,
+        url: &str,
+        form: Option<&HashMap<String, String>>,
+    ) -> Result<reqwest::Response, anyhow::Error> {
+        // CSRF retry: attempt to fetch Jenkins crumb on 403 and retry once.
+        self.ensure_cookie_refresh_once().await?;
+        let response = self.send_post_once(http_client, url, form, None).await?;
+
+        match response.status() {
+            StatusCode::UNAUTHORIZED => {
                 if self.refresh_cookie().await? {
-                    let headers = self.build_headers(true, None)?;
-                    let builder = self.client.post(url).headers(headers);
-                    let builder = if let Some(form) = form {
-                        builder.form(form)
-                    } else {
-                        builder
-                    };
-                    let retry = builder.send().await;
-                    return self.handle_response(retry).await;
+                    return self.send_post_once(http_client, url, form, None).await;
                 }
-                self.handle_response(Ok(response)).await
+                Ok(response)
             }
-            Ok(response) if response.status() == StatusCode::FORBIDDEN => {
-                self.cookie_store.update_from_response(&response, &self.base_url);
+            StatusCode::FORBIDDEN => {
                 if let Some((field, crumb)) = self.try_get_crumb().await? {
                     let mut extra = HashMap::new();
                     extra.insert(field.clone(), crumb.clone());
-                    let headers = self.build_headers(true, Some(extra))?;
-                    let builder = self.client.post(url).headers(headers);
-                    let builder = if let Some(form) = form {
-                        builder.form(form)
-                    } else {
-                        builder
-                    };
-                    let retry = builder.send().await;
-                    if let Ok(retry_response) = &retry {
-                        if (retry_response.status() == StatusCode::UNAUTHORIZED
-                            || retry_response.status() == StatusCode::FORBIDDEN)
-                            && self.refresh_cookie().await?
-                        {
-                            let mut extra = HashMap::new();
-                            extra.insert(field, crumb);
-                            let headers = self.build_headers(true, Some(extra))?;
-                            let builder = self.client.post(url).headers(headers);
-                            let builder = if let Some(form) = form {
-                                builder.form(form)
-                            } else {
-                                builder
-                            };
-                            let retry2 = builder.send().await;
-                            return self.handle_response(retry2).await;
-                        }
+                    let retry = self.send_post_once(http_client, url, form, Some(extra)).await?;
+                    if (retry.status() == StatusCode::UNAUTHORIZED || retry.status() == StatusCode::FORBIDDEN)
+                        && self.refresh_cookie().await?
+                    {
+                        let mut extra = HashMap::new();
+                        extra.insert(field, crumb);
+                        return self.send_post_once(http_client, url, form, Some(extra)).await;
                     }
-                    self.handle_response(retry).await
+                    Ok(retry)
                 } else {
                     if self.refresh_cookie().await? {
-                        let headers = self.build_headers(true, None)?;
-                        let builder = self.client.post(url).headers(headers);
-                        let builder = if let Some(form) = form {
-                            builder.form(form)
-                        } else {
-                            builder
-                        };
-                        let retry = builder.send().await;
-                        return self.handle_response(retry).await;
+                        return self.send_post_once(http_client, url, form, None).await;
                     }
-                    self.handle_response(Ok(response)).await
+                    Ok(response)
                 }
             }
-            _ => self.handle_response(result).await,
+            _ => Ok(response),
         }
+    }
+
+    async fn post_with_crumb_retry_raw(
+        &self,
+        url: &str,
+        form: Option<&HashMap<String, String>>,
+    ) -> Result<reqwest::Response, anyhow::Error> {
+        self.post_with_crumb_retry_with_client(&self.client, url, form).await
+    }
+
+    async fn post_with_crumb_retry(
+        &self,
+        url: &str,
+        form: Option<&HashMap<String, String>>,
+    ) -> Result<reqwest::Response, anyhow::Error> {
+        let response = self.post_with_crumb_retry_raw(url, form).await?;
+        self.handle_response(Ok(response)).await
+    }
+
+    async fn send_get_once(&self, url: &str) -> Result<reqwest::Response, anyhow::Error> {
+        let headers = self.build_headers(true, None)?;
+        let response = self.send_request(self.client.get(url).headers(headers)).await?;
+        Ok(response)
     }
 
     // GET once (optionally refresh cookie on 401/403), without handle_response.
     async fn get_with_refresh_raw(&self, url: &str) -> Result<reqwest::Response, anyhow::Error> {
         self.ensure_cookie_refresh_once().await?;
-        let headers = self.build_headers(true, None)?;
-        let response = self.client.get(url).headers(headers).send().await?;
+        let response = self.send_get_once(url).await?;
         if (response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN)
             && self.refresh_cookie().await?
         {
-            let headers = self.build_headers(true, None)?;
-            let retry = self.client.get(url).headers(headers).send().await?;
-            return Ok(retry);
+            return self.send_get_once(url).await;
         }
         Ok(response)
     }
@@ -416,7 +470,7 @@ impl JenkinsClient {
             request = request.form(&form);
         }
 
-        let response = self.handle_response(request.send().await).await?;
+        let response = self.handle_response(self.send_request(request).await).await?;
         // Apply extracted cookies; if empty, rely on Set-Cookie headers instead.
         if !config.cookie_updates.is_empty() {
             let updates = self.extract_cookie_updates(response, &config.cookie_updates).await?;
@@ -606,6 +660,14 @@ impl JenkinsClient {
             .user_agent("Jenkins CLI")
             .build()
             .expect("Failed to create reqwest client");
+        let no_redirect_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .user_agent("Jenkins CLI")
+            .build()
+            .expect("Failed to create no-redirect reqwest client");
         // curl -k --noproxy '*' --user "uusername:token" "http://jenkins_url/api/json"
         Self {
             base_url: base_url.to_string(),
@@ -614,8 +676,9 @@ impl JenkinsClient {
             cookie_refresh,
             cookie_refresh_attempted: AtomicBool::new(false),
             client,
+            no_redirect_client,
             follow_downstream,
-            active_build_url: std::sync::Mutex::new(None),
+            active_target: std::sync::Mutex::new(None),
             job_url: None,
         }
     }
@@ -938,8 +1001,12 @@ impl JenkinsClient {
             .headers()
             .get("Location")
             .ok_or_else(|| anyhow!("Missing Location header"))?
-            .to_str()?;
-        Ok(queue_location.to_string())
+            .to_str()?
+            .to_string();
+        let queue_id = extract_queue_item_id(&queue_location, Some(&self.base_url))
+            .ok_or_else(|| anyhow!("Invalid queue Location header: {}", queue_location))?;
+        self.set_active_target(Some(ActiveTarget::Queue(queue_id)));
+        Ok(queue_location)
     }
 
     /// Poll the queue item until it is executed and get the build URL
@@ -949,8 +1016,10 @@ impl JenkinsClient {
         queue_url: &str,
         event_receiver: &mut mpsc::Receiver<Event>,
     ) -> Result<String, anyhow::Error> {
-        *self.active_build_url.lock().unwrap_or_else(|error| error.into_inner()) = None;
-        let api_url = format_url(&format!("{}/api/json", queue_url));
+        let queue_id = extract_queue_item_id(queue_url, Some(&self.base_url))
+            .ok_or_else(|| anyhow!("Invalid queue URL: {}", queue_url))?;
+        self.set_active_target(Some(ActiveTarget::Queue(queue_id)));
+        let api_url = self.queue_item_api_url(queue_id)?;
         let mut spinner = Some(spinner::Spinner::new(t!("polling-queue-item")));
         let mut status_failures = 0u32;
 
@@ -983,16 +1052,23 @@ impl JenkinsClient {
                     // println!("{}, queue: {:?}", api_url, queue_item);
                     if let Some(executable) = queue_item["executable"].as_object() {
                         // if let Some(build_url) = executable["url"].as_str() // maybe domain is different
-                        if let Some(number) = executable["number"].as_i64() {
-                            let job_url = self.job_url.as_ref().unwrap();
-                            let build_url = format_url(&format!("{}/{}", job_url, number));
+                        if let Some(build_url) = self.build_url_from_queue_executable(executable) {
+                            self.set_active_target(Some(ActiveTarget::Build(build_url.clone())));
                             if let Some(sp) = spinner.take() {
                                 sp.finish_with_message(format!("Build URL: {}", build_url.underline().blue()));
                             } else {
                                 println!("Build URL: {}", build_url.underline().blue());
                             }
-                            break Ok(build_url.to_string());
+                            break Ok(build_url);
                         }
+                    }
+                    if queue_item["cancelled"].as_bool() == Some(true) {
+                        if let Some(sp) = spinner.take() {
+                            sp.finish_with_message(format!("Build result: {}", "ABORTED".bold().red()));
+                        } else {
+                            println!("Build result: {}", "ABORTED".bold().red());
+                        }
+                        break Err(anyhow::Error::new(PollEndReason::QueueItemCancelled));
                     }
                 },
                 msg = event_receiver.recv() => {
@@ -1013,7 +1089,7 @@ impl JenkinsClient {
                             if let Some(sp) = spinner.take() {
                                 sp.finish_with_message("".to_string());
                             }
-                            break Err(anyhow!("cancelled!"));
+                            break Err(anyhow::Error::new(PollEndReason::CancelledByUser));
                         }
                     }
                 },
@@ -1052,7 +1128,7 @@ impl JenkinsClient {
         if !visited_builds.insert(normalized_build_url) {
             return Ok(());
         }
-        *self.active_build_url.lock().unwrap_or_else(|error| error.into_inner()) = Some(build_url.to_string());
+        self.set_active_target(Some(ActiveTarget::Build(build_url.to_string())));
 
         let api_url = format_url(&format!("{}/api/json", build_url));
         let mut spinner = Some(spinner::Spinner::new("".to_string()));
@@ -1162,7 +1238,7 @@ impl JenkinsClient {
                     }
 
                     if building {
-                        delay((1000.0 * 0.5) as u64).await;
+                        self.wait_for_retry_or_cancel(event_receiver, 500).await?;
                     } else {
                         let Some(result) = build_info["result"].as_str() else {
                             status_failures += 1;
@@ -1221,7 +1297,7 @@ impl JenkinsClient {
                             if let Some(sp) = spinner.take() {
                                 sp.finish_with_message("".to_string());
                             }
-                            return Err(anyhow!("cancelled!"));
+                            return Err(anyhow::Error::new(PollEndReason::CancelledByUser));
                         }
                     }
                 },
@@ -1294,10 +1370,15 @@ impl JenkinsClient {
                 Ok(None) => {
                     terminal::print_line(t!("downstream-build-not-found", "name" => job.label.clone()).yellow())
                 }
-                Err(e) => terminal::print_line(
-                    t!("downstream-build-lookup-failed", "name" => job.label.clone(), "error" => e.to_string())
-                        .yellow(),
-                ),
+                Err(e) => {
+                    if matches!(e.downcast_ref::<PollEndReason>(), Some(PollEndReason::CancelledByUser)) {
+                        return Err(e);
+                    }
+                    terminal::print_line(
+                        t!("downstream-build-lookup-failed", "name" => job.label.clone(), "error" => e.to_string())
+                            .yellow(),
+                    )
+                }
             }
         }
 
@@ -1313,6 +1394,9 @@ impl JenkinsClient {
             if let Err(e) =
                 Box::pin(self.poll_build_status_inner(&build.build_url, event_receiver, true, visited_builds)).await
             {
+                if matches!(e.downcast_ref::<PollEndReason>(), Some(PollEndReason::CancelledByUser)) {
+                    return Err(e);
+                }
                 if first_error.is_none() {
                     first_error = Some(e);
                 }
@@ -1413,7 +1497,10 @@ impl JenkinsClient {
             tokio::select! {
                 _ = &mut sleep => return Ok(()),
                 msg = event_receiver.recv() => match msg {
-                    Some(Event::CancelPolling) | None => return Err(anyhow!("cancelled!")),
+                    Some(Event::CancelPolling) | None => {
+                        spinner::clear_active_spinner();
+                        return Err(anyhow::Error::new(PollEndReason::CancelledByUser));
+                    }
                     Some(Event::StopSpinner(acknowledged)) => pause_polling(event_receiver, acknowledged).await?,
                     Some(Event::ResumeSpinner) => continue,
                 },
@@ -1421,16 +1508,51 @@ impl JenkinsClient {
         }
     }
 
-    fn absolute_jenkins_url(&self, href: &str) -> String {
-        if href.starts_with("http://") || href.starts_with("https://") {
-            format_url(href)
-        } else {
-            format_url(&format!(
-                "{}/{}",
-                self.base_url.trim_end_matches('/'),
-                href.trim_start_matches('/')
-            ))
+    fn base_url_with_trailing_slash(&self) -> Result<url::Url, anyhow::Error> {
+        let mut url = url::Url::parse(&self.base_url)
+            .map_err(|e| anyhow!("Invalid Jenkins base URL '{}': {}", self.base_url, e))?;
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
         }
+        Ok(url)
+    }
+
+    fn resolve_configured_url(&self, raw_url: &str) -> Option<String> {
+        let base = self.base_url_with_trailing_slash().ok()?;
+        let base_path = base.path(); // always ends with '/'
+
+        let (raw_path, raw_query) = if let Ok(parsed) = url::Url::parse(raw_url) {
+            (parsed.path().to_string(), parsed.query().map(|q| q.to_string()))
+        } else if let Some(rest) = raw_url.strip_prefix('/') {
+            let mut joined = base.join(raw_url).ok()?;
+            // Preserve the configured context path (e.g. /jenkins/) without duplicating it.
+            let joined_path = joined.path().to_string();
+            let prefix_no_slash = base_path.trim_end_matches('/');
+            if base_path != "/" && !joined_path.starts_with(base_path) && joined_path != prefix_no_slash {
+                joined = base.join(rest).ok()?;
+            }
+            return Some(joined.to_string());
+        } else {
+            return base.join(raw_url).ok().map(|url| url.to_string());
+        };
+
+        // Rebase absolute URLs onto the configured base_url origin so Authorization/Cookie
+        // headers are never sent to a different host (e.g. behind a reverse proxy).
+        let mut target = base.clone();
+        let prefix_no_slash = base_path.trim_end_matches('/');
+        let final_path = if base_path == "/" || raw_path.starts_with(base_path) || raw_path == prefix_no_slash {
+            raw_path
+        } else {
+            format!("{}{}", base_path, raw_path.trim_start_matches('/'))
+        };
+        target.set_path(&final_path);
+        target.set_query(raw_query.as_deref());
+        Some(target.to_string())
+    }
+
+    fn absolute_jenkins_url(&self, href: &str) -> String {
+        self.resolve_configured_url(href).unwrap_or_else(|| format_url(href))
     }
 
     fn relative_jenkins_url(&self, url: &str) -> Option<String> {
@@ -1454,29 +1576,269 @@ impl JenkinsClient {
         Ok(())
     }
 
-    /// Check if there is an ongoing build and return the build status and number
-    pub async fn is_building(&self) -> Result<BuildStatus, anyhow::Error> {
-        let active_build_url = self
-            .active_build_url
+    fn set_active_target(&self, target: Option<ActiveTarget>) {
+        *self.active_target.lock().unwrap_or_else(|error| error.into_inner()) = target;
+    }
+
+    pub(crate) fn snapshot_active_target(&self) -> Option<ActiveTarget> {
+        self.active_target
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(build_url) = active_build_url {
-            let response = self
-                .get_with_refresh(&format_url(&format!("{build_url}/api/json")))
-                .await?;
-            let info: serde_json::Value = response.json().await?;
-            let building = info["building"]
-                .as_bool()
-                .ok_or_else(|| anyhow!("Build status incomplete"))?;
-            let id = info["number"].as_u64().and_then(|number| u32::try_from(number).ok());
-            return Ok(BuildStatus {
-                building,
+            .clone()
+    }
+
+    fn promote_shared_queue_target(&self, queue_id: u64, build_url: &str) {
+        let mut guard = self.active_target.lock().unwrap_or_else(|error| error.into_inner());
+        if *guard == Some(ActiveTarget::Queue(queue_id)) {
+            *guard = Some(ActiveTarget::Build(build_url.to_string()));
+        }
+    }
+
+    fn has_active_target_ref(&self) -> bool {
+        self.active_target
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
+
+    fn queue_item_api_url(&self, queue_id: u64) -> Result<String, anyhow::Error> {
+        let base = self.base_url_with_trailing_slash()?;
+        let url = base
+            .join(&format!("queue/item/{queue_id}/api/json"))
+            .map_err(|e| anyhow!("Failed to build queue item URL: {}", e))?;
+        Ok(url.to_string())
+    }
+
+    fn queue_cancel_url(&self, queue_id: u64) -> Result<String, anyhow::Error> {
+        let base = self.base_url_with_trailing_slash()?;
+        let mut url = base
+            .join("queue/cancelItem")
+            .map_err(|e| anyhow!("Failed to build queue cancel URL: {}", e))?;
+        url.query_pairs_mut().append_pair("id", &queue_id.to_string());
+        Ok(url.to_string())
+    }
+
+    fn build_url_from_queue_executable(&self, executable: &serde_json::Map<String, JsonValue>) -> Option<String> {
+        if let Some(number) = executable.get("number").and_then(|v| v.as_i64()) {
+            if let Some(job_url) = self.job_url.as_ref() {
+                return Some(format_url(&format!("{}/{}", job_url, number)));
+            }
+        }
+        executable
+            .get("url")
+            .and_then(|v| v.as_str())
+            .and_then(|url| self.resolve_configured_url(url))
+    }
+
+    fn parse_build_target_state(info: &serde_json::Value) -> Result<TargetState, TargetInspectError> {
+        let Some(building) = info["building"].as_bool() else {
+            return Err(TargetInspectError::Transient);
+        };
+        let id = info["number"].as_u64().and_then(|number| u32::try_from(number).ok());
+        if building {
+            return Ok(TargetState::Running { id });
+        }
+        match info["result"].as_str() {
+            Some("ABORTED") => Ok(TargetState::Cancelled { id }),
+            Some(result) => Ok(TargetState::Completed {
                 id,
-                last_build: id,
-                last_completed: if building { None } else { id },
-                in_queue: false,
-            });
+                result: Some(result.to_string()),
+            }),
+            None => Ok(TargetState::Unknown),
+        }
+    }
+
+    async fn inspect_build_url(&self, build_url: &str) -> Result<TargetState, TargetInspectError> {
+        let api_url = format_url(&format!("{build_url}/api/json"));
+        let response = self
+            .get_with_refresh_raw(&api_url)
+            .await
+            .map_err(|_| TargetInspectError::Transient)?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                let _ = self.handle_response(Ok(response)).await;
+                Err(TargetInspectError::PermissionDenied)
+            }
+            status if !status.is_success() => Err(TargetInspectError::Transient),
+            _ => {
+                let info: serde_json::Value = response.json().await.map_err(|_| TargetInspectError::Transient)?;
+                Self::parse_build_target_state(&info)
+            }
+        }
+    }
+
+    /// Strict fallback when a queue item returns 404 (e.g. LeftItem cache expired):
+    /// locate the build ONLY by matching `queueId` exactly; never guess via `lastBuild`.
+    async fn find_build_by_queue_id(
+        &self,
+        queue_id: u64,
+        target: &mut Option<ActiveTarget>,
+    ) -> Result<TargetState, TargetInspectError> {
+        let Some(job_url) = self.job_url.as_ref() else {
+            return Ok(TargetState::Unknown);
+        };
+        let api_url = format_url(&format!(
+            "{}/api/json?tree=builds[number,queueId,building,result]{{0,20}}",
+            job_url
+        ));
+        let response = match self.get_with_refresh_raw(&api_url).await {
+            Ok(response) => response,
+            Err(_) => return Ok(TargetState::Unknown),
+        };
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                let _ = self.handle_response(Ok(response)).await;
+                return Err(TargetInspectError::PermissionDenied);
+            }
+            status if !status.is_success() => return Ok(TargetState::Unknown),
+            _ => {}
+        }
+        let job_info: serde_json::Value = match response.json().await {
+            Ok(info) => info,
+            Err(_) => return Ok(TargetState::Unknown),
+        };
+        let Some(builds) = job_info["builds"].as_array() else {
+            return Ok(TargetState::Unknown);
+        };
+        for build in builds {
+            if build["queueId"].as_u64() == Some(queue_id) {
+                if let Some(number) = build["number"].as_u64() {
+                    let build_url = format_url(&format!("{}/{}", job_url, number));
+                    *target = Some(ActiveTarget::Build(build_url.clone()));
+                    self.promote_shared_queue_target(queue_id, &build_url);
+                    return Self::parse_build_target_state(build);
+                }
+            }
+        }
+        Ok(TargetState::NotFoundNoMatchingBuild)
+    }
+
+    pub(crate) async fn inspect_target(
+        &self,
+        target: &mut Option<ActiveTarget>,
+    ) -> Result<TargetState, TargetInspectError> {
+        match target.clone() {
+            Some(ActiveTarget::Build(build_url)) => self.inspect_build_url(&build_url).await,
+            Some(ActiveTarget::Queue(queue_id)) => {
+                let api_url = self
+                    .queue_item_api_url(queue_id)
+                    .map_err(|_| TargetInspectError::Transient)?;
+                let response = self
+                    .get_with_refresh_raw(&api_url)
+                    .await
+                    .map_err(|_| TargetInspectError::Transient)?;
+                match response.status() {
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        let _ = self.handle_response(Ok(response)).await;
+                        Err(TargetInspectError::PermissionDenied)
+                    }
+                    StatusCode::NOT_FOUND => self.find_build_by_queue_id(queue_id, target).await,
+                    status if !status.is_success() => Err(TargetInspectError::Transient),
+                    _ => {
+                        let queue_item: serde_json::Value =
+                            response.json().await.map_err(|_| TargetInspectError::Transient)?;
+                        if let Some(executable) = queue_item["executable"].as_object() {
+                            if let Some(build_url) = self.build_url_from_queue_executable(executable) {
+                                *target = Some(ActiveTarget::Build(build_url.clone()));
+                                self.promote_shared_queue_target(queue_id, &build_url);
+                                return self.inspect_build_url(&build_url).await;
+                            }
+                        }
+                        if queue_item["cancelled"].as_bool() == Some(true) {
+                            return Ok(TargetState::Cancelled { id: None });
+                        }
+                        Ok(TargetState::Queued { queue_id })
+                    }
+                }
+            }
+            None => Ok(TargetState::Unknown),
+        }
+    }
+
+    pub(crate) async fn inspect_active_target(&self) -> Result<TargetState, TargetInspectError> {
+        let mut target = self.snapshot_active_target();
+        self.inspect_target(&mut target).await
+    }
+
+    async fn send_stop_post(&self, api_url: &str, is_queue_cancel: bool) -> StopAttempt {
+        let result = if is_queue_cancel {
+            // Queue cancellation uses a no-redirect client so 302 redirects (e.g. to /login, /,
+            // or another /queue/cancelItem?id=...) are never mistaken for a direct 204 confirmation.
+            self.post_with_crumb_retry_with_client(&self.no_redirect_client, api_url, None)
+                .await
+        } else {
+            self.post_with_crumb_retry_raw(api_url, None).await
+        };
+        match result {
+            Ok(response) => match response.status() {
+                status if is_queue_cancel && status == StatusCode::NO_CONTENT => StopAttempt::Accepted,
+                status if is_queue_cancel && (status.is_success() || status.is_redirection()) => StopAttempt::Uncertain,
+                status if !is_queue_cancel && status.is_success() => StopAttempt::Accepted,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    let _ = self.handle_response(Ok(response)).await;
+                    StopAttempt::PermissionDenied
+                }
+                status if status == StatusCode::NOT_FOUND || status.is_server_error() => StopAttempt::Uncertain,
+                _ => {
+                    let _ = self.handle_response(Ok(response)).await;
+                    StopAttempt::Failed
+                }
+            },
+            Err(_) => StopAttempt::Uncertain,
+        }
+    }
+
+    pub(crate) async fn stop_target(&self, target: &Option<ActiveTarget>) -> StopAttempt {
+        match target {
+            Some(ActiveTarget::Build(build_url)) => {
+                let api_url = format_url(&format!("{build_url}/stop"));
+                self.send_stop_post(&api_url, false).await
+            }
+            Some(ActiveTarget::Queue(queue_id)) => match self.queue_cancel_url(*queue_id) {
+                Ok(api_url) => self.send_stop_post(&api_url, true).await,
+                Err(_) => StopAttempt::Failed,
+            },
+            None => StopAttempt::Failed,
+        }
+    }
+
+    pub(crate) async fn stop_active_target(&self) -> StopAttempt {
+        let target = self.snapshot_active_target();
+        self.stop_target(&target).await
+    }
+
+    /// Check if there is an ongoing build and return the build status and number
+    #[allow(dead_code)]
+    pub async fn is_building(&self) -> Result<BuildStatus, anyhow::Error> {
+        if self.has_active_target_ref() {
+            return match self.inspect_active_target().await {
+                Ok(TargetState::Queued { .. }) => Ok(BuildStatus {
+                    building: false,
+                    id: None,
+                    last_build: None,
+                    last_completed: None,
+                    in_queue: true,
+                }),
+                Ok(TargetState::Running { id }) => Ok(BuildStatus {
+                    building: true,
+                    id,
+                    last_build: id,
+                    last_completed: None,
+                    in_queue: false,
+                }),
+                Ok(TargetState::Cancelled { id }) | Ok(TargetState::Completed { id, .. }) => Ok(BuildStatus {
+                    building: false,
+                    id,
+                    last_build: id,
+                    last_completed: id,
+                    in_queue: false,
+                }),
+                Ok(TargetState::NotFoundNoMatchingBuild | TargetState::Unknown) => {
+                    Err(anyhow!("Unable to confirm build status"))
+                }
+                Err(TargetInspectError::PermissionDenied) => Err(anyhow!("Permission denied checking build status")),
+                Err(TargetInspectError::Transient) => Err(anyhow!("Failed to check build status")),
+            };
         }
         let job_url = self.job_url.as_ref().unwrap();
         let job_api_url = format_url(&format!(
@@ -1534,27 +1896,26 @@ impl JenkinsClient {
             in_queue,
         })
     }
+
     #[allow(dead_code)]
     pub async fn cancel_build(&self, build_number: Option<u32>) -> Result<(), anyhow::Error> {
-        let active_build_url = self
-            .active_build_url
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let api_url = match (&active_build_url, &self.job_url) {
-            (Some(build_url), _) => format_url(&format!("{build_url}/stop")),
-            (None, Some(url)) => match build_number {
+        if self.has_active_target_ref() {
+            return match self.stop_active_target().await {
+                StopAttempt::Accepted => Ok(()),
+                StopAttempt::Uncertain => Err(anyhow!("Cancellation outcome uncertain")),
+                StopAttempt::PermissionDenied => Err(anyhow!("Permission denied cancelling build")),
+                StopAttempt::Failed => Err(anyhow!("Failed to cancel build")),
+            };
+        }
+        let api_url = match &self.job_url {
+            Some(url) => match build_number {
                 Some(number) => format_url(&format!("{}/{}/stop", url, number)),
                 _ => format_url(&format!("{}/lastBuild/stop", url)),
             },
-            _ => return Ok(()),
+            None => return Ok(()),
         };
         match self.post_with_crumb_retry(&api_url, None).await {
-            Ok(_response) => {
-                // println!("response: {:?}", _response);
-                // println!("status: {:?}", _response.status()); // 302 redirect -> 200
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(e) => {
                 println!("{}", t!("cancel-build-error", "error" => e.to_string()));
                 Err(e)
@@ -1567,6 +1928,27 @@ impl JenkinsClient {
         let response = self.get_with_refresh(&api_url).await?;
         let project: JenkinsJob = response.json().await?;
         Ok(project)
+    }
+}
+
+fn extract_queue_item_id(queue_url: &str, base_url: Option<&str>) -> Option<u64> {
+    let parsed = url::Url::parse(queue_url).ok().or_else(|| {
+        let mut base = url::Url::parse(base_url.unwrap_or("http://jenkins.local/")).ok()?;
+        if !base.path().ends_with('/') {
+            let path = format!("{}/", base.path());
+            base.set_path(&path);
+        }
+        base.join(queue_url).ok()
+    })?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|seg| !seg.is_empty()).collect();
+    if segments.len() >= 3
+        && segments[segments.len() - 3] == "queue"
+        && segments[segments.len() - 2] == "item"
+        && segments[segments.len() - 1].chars().all(|ch| ch.is_ascii_digit())
+    {
+        segments[segments.len() - 1].parse::<u64>().ok()
+    } else {
+        None
     }
 }
 
@@ -1630,7 +2012,10 @@ async fn pause_polling(
             Some(Event::StopSpinner(acknowledged)) => {
                 let _ = acknowledged.send(());
             }
-            Some(Event::CancelPolling) | None => return Err(anyhow!("cancelled!")),
+            Some(Event::CancelPolling) | None => {
+                spinner::clear_active_spinner();
+                return Err(anyhow::Error::new(PollEndReason::CancelledByUser));
+            }
         }
     }
 }
@@ -1704,5 +2089,510 @@ mod tests {
             super::build_relative_url_to_job_url("job/forder-test/job/main/123/", 123),
             "job/forder-test/job/main"
         );
+    }
+
+    #[test]
+    fn extracts_queue_item_id_from_queue_urls() {
+        let base = Some("https://ci.example.org/jenkins");
+        assert_eq!(
+            super::extract_queue_item_id("http://jenkins.example.com/queue/item/99/", base),
+            Some(99)
+        );
+        assert_eq!(
+            super::extract_queue_item_id("https://ci.example.org/jenkins/queue/item/12345", base),
+            Some(12345)
+        );
+        assert_eq!(super::extract_queue_item_id("/jenkins/queue/item/42/", base), Some(42));
+        assert_eq!(super::extract_queue_item_id("/queue/item/42/?foo=bar", base), Some(42));
+        assert_eq!(super::extract_queue_item_id("queue/item/42/", base), Some(42));
+        assert_eq!(
+            super::extract_queue_item_id("http://internal-host:8080/queue/item/7/?x=1#frag", base),
+            Some(7)
+        );
+        assert_eq!(
+            super::extract_queue_item_id("http://jenkins.example.com/queue/item/abc/", base),
+            None
+        );
+        assert_eq!(
+            super::extract_queue_item_id("http://jenkins.example.com/queue/item/42/extra", base),
+            None
+        );
+        assert_eq!(
+            super::extract_queue_item_id("http://jenkins.example.com/job/demo/1", base),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_queue_urls_with_context_path_and_never_leaks_foreign_host() {
+        let client = super::JenkinsClient::new("https://ci.example.org/jenkins", None, None, None, None);
+        for location in [
+            "https://ci.example.org/jenkins/queue/item/42/",
+            "http://internal-jenkins:8080/jenkins/queue/item/42/",
+            "http://internal-jenkins:8080/queue/item/42/?foo=bar",
+            "/jenkins/queue/item/42/",
+            "/queue/item/42/?foo=bar",
+            "queue/item/42/",
+            "queue/item/42",
+        ] {
+            let queue_id = super::extract_queue_item_id(location, Some(&client.base_url)).unwrap();
+            assert_eq!(queue_id, 42);
+            assert_eq!(
+                client.queue_item_api_url(queue_id).unwrap(),
+                "https://ci.example.org/jenkins/queue/item/42/api/json"
+            );
+            assert_eq!(
+                client.queue_cancel_url(queue_id).unwrap(),
+                "https://ci.example.org/jenkins/queue/cancelItem?id=42"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_configured_urls_without_duplicating_context_path_or_foreign_origin() {
+        let client = super::JenkinsClient::new("https://ci.example.org/jenkins", None, None, None, None);
+        assert_eq!(
+            client.absolute_jenkins_url("/jenkins/job/demo/11/"),
+            "https://ci.example.org/jenkins/job/demo/11/"
+        );
+        assert_eq!(
+            client.absolute_jenkins_url("/job/demo/11/"),
+            "https://ci.example.org/jenkins/job/demo/11/"
+        );
+        assert_eq!(
+            client.absolute_jenkins_url("job/demo/11/"),
+            "https://ci.example.org/jenkins/job/demo/11/"
+        );
+        assert_eq!(
+            client.absolute_jenkins_url("http://internal-jenkins:8080/jenkins/job/demo/11/"),
+            "https://ci.example.org/jenkins/job/demo/11/"
+        );
+        assert_eq!(
+            client.absolute_jenkins_url("http://internal-jenkins:8080/job/demo/11/"),
+            "https://ci.example.org/jenkins/job/demo/11/"
+        );
+    }
+    async fn accept_http_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (tokio::net::TcpStream, String, std::collections::HashMap<String, String>) {
+        use tokio::io::AsyncReadExt;
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0; 2048];
+        while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = std::collections::HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        (stream, request_line, headers)
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let mut raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in extra_headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(body);
+        stream.write_all(raw.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downstream_cancel_propagates_and_stops_only_snapshotted_target() {
+        use super::*;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
+        let jobs: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|name| DownstreamJobLink {
+                href: format!("/job/{name}"),
+                label: name.to_owned(),
+            })
+            .collect();
+        let located = jobs
+            .iter()
+            .map(|job| DownstreamBuild {
+                build_url: format!("{}{}/1", client.base_url, job.href),
+                job: job.clone(),
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(Event::StopSpinner(ack_tx)).await.unwrap();
+
+        let worker = client.clone();
+        let handle = tokio::spawn(async move {
+            worker
+                .maybe_follow_downstream_builds(
+                    "ignored",
+                    &jobs,
+                    located,
+                    Some(BuildIdentity {
+                        number: 1,
+                        upstream_url: "job/root".to_owned(),
+                    }),
+                    &mut rx,
+                    &mut HashSet::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Snapshot target before signalling CancelPolling, matching handle_ctrl_c().
+        let mut snapshot = client.snapshot_active_target();
+        assert_eq!(snapshot, Some(ActiveTarget::Build(format!("{url}/job/A/1"))));
+        tx.send(Event::CancelPolling).await.unwrap();
+
+        let cancel_client = client.clone();
+        let cancel = async move {
+            let state = cancel_client.inspect_target(&mut snapshot).await.unwrap();
+            assert_eq!(state, TargetState::Running { id: Some(1) });
+            cancel_client.stop_target(&snapshot).await
+        };
+        let serve = async {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, line, _) = accept_http_request(&listener).await;
+                requests.push(line);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                write_http_response(&mut stream, "200 OK", &[], r#"{"number":1,"building":true}"#).await;
+            }
+            requests
+        };
+        let (stop_attempt, requests) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(cancel, serve) })
+                .await
+                .expect("cancel operation timed out");
+
+        let poll_err = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            poll_err.downcast_ref::<PollEndReason>(),
+            Some(&PollEndReason::CancelledByUser)
+        );
+        assert_eq!(stop_attempt, StopAttempt::Accepted);
+        assert_eq!(
+            requests,
+            vec!["GET /job/A/1/api/json HTTP/1.1", "POST /job/A/1/stop HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_cancel_during_locate_retry_propagates_immediately() {
+        use super::*;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
+        let jobs: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|name| DownstreamJobLink {
+                href: format!("/job/{name}"),
+                label: name.to_owned(),
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let worker = client.clone();
+        let handle = tokio::spawn(async move {
+            worker
+                .maybe_follow_downstream_builds(
+                    "ignored",
+                    &jobs,
+                    Vec::new(),
+                    Some(BuildIdentity {
+                        number: 1,
+                        upstream_url: "job/root".to_owned(),
+                    }),
+                    &mut rx,
+                    &mut HashSet::new(),
+                )
+                .await
+        });
+
+        let (mut stream, line, _) = tokio::time::timeout(Duration::from_secs(2), accept_http_request(&listener))
+            .await
+            .unwrap();
+        assert!(line.starts_with("GET /job/A/api/json"));
+        write_http_response(&mut stream, "200 OK", &[], r#"{"builds":[]}"#).await;
+
+        // Cancel while locate_downstream_build_with_retry is sleeping before retry.
+        tx.send(Event::CancelPolling).await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PollEndReason>(),
+            Some(&PollEndReason::CancelledByUser)
+        );
+        // Must not proceed to look up downstream job B.
+        assert!(tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn downstream_ordinary_build_failure_continues_to_next_downstream() {
+        use super::*;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
+        let jobs: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|name| DownstreamJobLink {
+                href: format!("/job/{name}"),
+                label: name.to_owned(),
+            })
+            .collect();
+        let located = jobs
+            .iter()
+            .map(|job| DownstreamBuild {
+                build_url: format!("{}{}/1", client.base_url, job.href),
+                job: job.clone(),
+            })
+            .collect();
+        let (_tx, mut rx) = mpsc::channel(8);
+
+        let worker = client.clone();
+        let handle = tokio::spawn(async move {
+            worker
+                .maybe_follow_downstream_builds(
+                    "ignored",
+                    &jobs,
+                    located,
+                    Some(BuildIdentity {
+                        number: 1,
+                        upstream_url: "job/root".to_owned(),
+                    }),
+                    &mut rx,
+                    &mut HashSet::new(),
+                )
+                .await
+        });
+
+        let serve = async {
+            let mut seen = Vec::new();
+            for (expected_prefix, body) in [
+                (
+                    "GET /job/A/1/api/json",
+                    r#"{"building":false,"number":1,"result":"FAILURE"}"#,
+                ),
+                ("GET /job/A/1/logText/progressiveHtml", "build A failed\n"),
+                (
+                    "GET /job/B/1/api/json",
+                    r#"{"building":false,"number":1,"result":"SUCCESS"}"#,
+                ),
+                ("GET /job/B/1/logText/progressiveHtml", "build B succeeded\n"),
+            ] {
+                let (mut stream, line, _) = accept_http_request(&listener).await;
+                assert!(line.starts_with(expected_prefix), "unexpected request: {line}");
+                seen.push(line);
+                write_http_response(&mut stream, "200 OK", &[("X-Text-Size", "10")], body).await;
+            }
+            seen
+        };
+
+        let (result, seen) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(handle, serve) })
+            .await
+            .expect("downstream failure test timed out");
+        let err = result.unwrap().unwrap_err();
+        assert!(err.downcast_ref::<PollEndReason>().is_none());
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn snapshot_target_ignores_concurrent_shared_target_switch() {
+        use super::*;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = std::sync::Arc::new(JenkinsClient::new(&url, None, None, None, None));
+        client.set_active_target(Some(ActiveTarget::Build(format!("{url}/job/A/1"))));
+        let mut snapshot = client.snapshot_active_target();
+
+        // Simulate shared target switching to B while cancelling A.
+        client.set_active_target(Some(ActiveTarget::Build(format!("{url}/job/B/1"))));
+
+        let serve = async {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, line, _) = accept_http_request(&listener).await;
+                requests.push(line);
+                write_http_response(&mut stream, "200 OK", &[], r#"{"number":1,"building":true}"#).await;
+            }
+            requests
+        };
+        let cancel = async {
+            let state = client.inspect_target(&mut snapshot).await.unwrap();
+            assert_eq!(state, TargetState::Running { id: Some(1) });
+            client.stop_target(&snapshot).await
+        };
+
+        let (attempt, requests) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(cancel, serve) })
+            .await
+            .unwrap();
+        assert_eq!(attempt, StopAttempt::Accepted);
+        assert_eq!(
+            requests,
+            vec!["GET /job/A/1/api/json HTTP/1.1", "POST /job/A/1/stop HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_rotation_across_queue_crumb_and_build_cancel_updates_subsequent_headers() {
+        use super::*;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut client = JenkinsClient::new(&url, None, Some("JSESSIONID=init"), None, None);
+        client.job_url = Some(format!("{url}/job/example"));
+        let mut target = Some(ActiveTarget::Queue(99));
+
+        let server = tokio::spawn(async move {
+            // 1. Queue GET rotates JSESSIONID -> q1
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "GET /queue/item/99/api/json HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=init"));
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("Set-Cookie", "JSESSIONID=q1; Path=/")],
+                r#"{"id":99}"#,
+            )
+            .await;
+
+            // 2. Queue cancel POST sends q1, receives 403 + Set-Cookie f1
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "POST /queue/cancelItem?id=99 HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=q1"));
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                &[("Set-Cookie", "JSESSIONID=f1; Path=/")],
+                "",
+            )
+            .await;
+
+            // 3. Crumb GET sends f1, returns crumb + Set-Cookie c1
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "GET /crumbIssuer/api/json HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=f1"));
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("Set-Cookie", "JSESSIONID=c1; Path=/")],
+                r#"{"crumbRequestField":"Jenkins-Crumb","crumb":"crumb-xyz"}"#,
+            )
+            .await;
+
+            // 4. Retried queue cancel POST sends c1 + Jenkins-Crumb, returns 500 + Set-Cookie p1
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "POST /queue/cancelItem?id=99 HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=c1"));
+            assert_eq!(headers.get("jenkins-crumb").map(String::as_str), Some("crumb-xyz"));
+            write_http_response(
+                &mut stream,
+                "500 Internal Server Error",
+                &[("Set-Cookie", "JSESSIONID=p1; Path=/")],
+                "",
+            )
+            .await;
+
+            // 5. Queue re-check GET sends p1, returns executable #11
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "GET /queue/item/99/api/json HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=p1"));
+            write_http_response(&mut stream, "200 OK", &[], r#"{"id":99,"executable":{"number":11}}"#).await;
+
+            // 6. Build GET sends p1, rotates cookie -> b1
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "GET /job/example/11/api/json HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=p1"));
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                &[("Set-Cookie", "JSESSIONID=b1; Path=/")],
+                r#"{"number":11,"building":true}"#,
+            )
+            .await;
+
+            // 7. Build stop POST sends b1, rotates cookie -> b2
+            let (mut stream, line, headers) = accept_http_request(&listener).await;
+            assert_eq!(line, "POST /job/example/11/stop HTTP/1.1");
+            assert_eq!(headers.get("cookie").map(String::as_str), Some("JSESSIONID=b1"));
+            write_http_response(&mut stream, "200 OK", &[("Set-Cookie", "JSESSIONID=b2; Path=/")], "").await;
+        });
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), client.inspect_target(&mut target))
+                .await
+                .unwrap()
+                .unwrap(),
+            TargetState::Queued { queue_id: 99 }
+        );
+        assert_eq!(client.cookie_store.get_value("JSESSIONID").as_deref(), Some("q1"));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), client.stop_target(&target))
+                .await
+                .unwrap(),
+            StopAttempt::Uncertain
+        );
+        assert_eq!(client.cookie_store.get_value("JSESSIONID").as_deref(), Some("p1"));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), client.inspect_target(&mut target))
+                .await
+                .unwrap()
+                .unwrap(),
+            TargetState::Running { id: Some(11) }
+        );
+        assert_eq!(client.cookie_store.get_value("JSESSIONID").as_deref(), Some("b1"));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), client.stop_target(&target))
+                .await
+                .unwrap(),
+            StopAttempt::Accepted
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(client.cookie_store.get_value("JSESSIONID").as_deref(), Some("b2"));
     }
 }
