@@ -2,14 +2,17 @@
 // for tests
 // use jenkins::utils::version_compare;
 
+mod cli;
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
 pub mod constants;
 #[doc(hidden)]
 pub mod env_checks;
+mod flow;
 #[doc(hidden)]
 pub mod i18n;
+mod interrupts;
 pub mod jenkins;
 #[doc(hidden)]
 pub mod migrations;
@@ -21,4 +24,7 @@ pub mod prompt;
 pub mod spinner;
 #[doc(hidden)]
 pub mod terminal;
+mod update;
 pub mod utils;
+
+pub use cli::run;
