@@ -1,0 +1,251 @@
+#![cfg(target_os = "linux")]
+
+mod common;
+#[path = "cli/pty.rs"]
+mod pty;
+#[path = "cli/shared.rs"]
+mod shared;
+
+use std::time::Duration;
+
+use rustix::termios::LocalModes;
+
+use common::mock_jenkins::{CapturedRequest, MockJenkinsServer, MockResponse};
+use pty::PtySession;
+use shared::{basic_auth_header, parse_cookie_header, IsolatedHome};
+
+const PTY_TEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn request_pairs(recorded: &[CapturedRequest]) -> Vec<(&str, &str)> {
+    recorded
+        .iter()
+        .map(|req| (req.method.as_str(), req.path.as_str()))
+        .collect()
+}
+
+fn read_jenkins_entries(home: &IsolatedHome) -> (String, Vec<toml::Value>) {
+    let raw = std::fs::read_to_string(home.config_path()).expect("read .jenkins.toml");
+    let parsed: toml::Value = toml::from_str(&raw).expect("valid .jenkins.toml");
+    let entries = parsed["jenkins"].as_array().expect("jenkins array").clone();
+    (raw, entries)
+}
+
+#[tokio::test]
+async fn pty_select_second_account_for_duplicate_url_uses_its_auth_and_persists_only_second_entry() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let job_url = format!("{root}/job/example");
+
+    home.write_config(&format!(
+        r#"[config]
+locale = "en-US"
+check_update = false
+
+[[jenkins]]
+name = "account-alpha"
+url = "{job_url}"
+user = "alice"
+token = "alice-token"
+cookie = "jwt_token=alice-old"
+
+[[jenkins]]
+name = "account-beta"
+url = "{job_url}"
+user = "bob"
+token = "bob-token"
+cookie = "jwt_token=bob-old; other=keep-beta"
+"#
+    ));
+    home.write_presets(&format!(
+        r#"version = 2
+
+[[jobs]]
+service_url = "{root}"
+job_url = "{job_url}"
+job_name = "example"
+
+[[jobs.presets]]
+name = "release"
+"#
+    ));
+
+    let job_json = serde_json::json!({
+        "name": "example",
+        "displayName": "Example Job",
+        "url": format!("{job_url}/"),
+        "_class": "hudson.model.FreeStyleProject"
+    })
+    .to_string();
+
+    let mut handler = move |req: &CapturedRequest| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/job/example/api/json") => MockResponse::ok(job_json.clone())
+            .with_header("Set-Cookie", "jwt_token=bob-rotated; Path=/")
+            .with_header("Set-Cookie", "JSESSIONID=bob-transient; Path=/"),
+        ("GET", "/job/example/config.xml") => MockResponse::ok("<project></project>"),
+        ("POST", "/job/example/build") => MockResponse::status("500 Internal Server Error", "controlled exit"),
+        _ => MockResponse::status(
+            "500 Internal Server Error",
+            format!("unexpected request: {}", req.request_line),
+        ),
+    };
+
+    let mut session = PtySession::spawn(&home, &["--preset", "release"], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "first service menu",
+            &["Select Jenkins service", "account-alpha", "account-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Move selection down to the second account (`account-beta`) and wait for redraw before Enter.
+    session.send_bytes(b"\t").await;
+    session
+        .wait_for_prompt_ready(
+            "move selection to account-beta",
+            &["account-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session.send_bytes(b"\r").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(1), "output:\n{}", exit.plain_output);
+    assert!(
+        exit.plain_output.contains("Failed to trigger build"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert_eq!(
+        request_pairs(&exit.recorded),
+        vec![
+            ("GET", "/job/example/api/json"),
+            ("GET", "/job/example/config.xml"),
+            ("POST", "/job/example/build"),
+        ]
+    );
+
+    let expected_auth = basic_auth_header("bob", "bob-token");
+    for req in &exit.recorded {
+        assert_eq!(req.header("authorization"), Some(expected_auth.as_str()));
+    }
+    assert_eq!(
+        parse_cookie_header(exit.recorded[0].header("cookie").unwrap_or_default()),
+        vec![
+            ("jwt_token".to_string(), "bob-old".to_string()),
+            ("other".to_string(), "keep-beta".to_string()),
+        ]
+    );
+    for req in &exit.recorded[1..] {
+        assert_eq!(
+            parse_cookie_header(req.header("cookie").unwrap_or_default()),
+            vec![
+                ("JSESSIONID".to_string(), "bob-transient".to_string()),
+                ("jwt_token".to_string(), "bob-rotated".to_string()),
+                ("other".to_string(), "keep-beta".to_string()),
+            ]
+        );
+    }
+
+    let (raw, entries) = read_jenkins_entries(&home);
+    assert_eq!(entries.len(), 2, "config:\n{raw}");
+    assert_eq!(entries[0]["cookie"].as_str(), Some("jwt_token=alice-old"));
+    assert_eq!(
+        entries[1]["cookie"].as_str(),
+        Some("jwt_token=bob-rotated; other=keep-beta"),
+        "config:\n{raw}"
+    );
+}
+
+#[tokio::test]
+async fn pty_first_service_menu_esc_vim_quit_exits_cleanly_and_restores_terminal() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+
+    home.write_config(&format!(
+        r#"[config]
+locale = "en-US"
+check_update = false
+
+[[jenkins]]
+name = "svc-alpha"
+url = "{root}/alpha"
+user = "user-a"
+token = "token-a"
+
+[[jenkins]]
+name = "svc-beta"
+url = "{root}/beta"
+user = "user-b"
+token = "token-b"
+"#
+    ));
+
+    let mut handler = |req: &CapturedRequest| {
+        MockResponse::status(
+            "500 Internal Server Error",
+            format!("unexpected request: {}", req.request_line),
+        )
+    };
+
+    let mut session = PtySession::spawn(&home, &[], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "initial service menu",
+            &["Select Jenkins service", "svc-alpha", "svc-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Enter vim mode with Esc, wait for redraw, then quit with q.
+    session
+        .quit_fuzzy_select_via_vim(
+            "quit initial service menu",
+            "Select Jenkins service",
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
+    assert!(
+        exit.recorded.is_empty(),
+        "expected zero HTTP requests when quitting first service menu"
+    );
+
+    // Cursor visibility must be restored after menu exit (`\x1b[?25h` after last `\x1b[?25l`).
+    let last_show = exit
+        .raw_output
+        .rfind("\x1b[?25h")
+        .expect("expected cursor-show sequence \\x1b[?25h in PTY output");
+    if let Some(last_hide) = exit.raw_output.rfind("\x1b[?25l") {
+        assert!(
+            last_show > last_hide,
+            "cursor-show sequence must appear after last cursor-hide sequence"
+        );
+    }
+
+    // Terminal canonical / signal / echo modes must be restored on clean exit.
+    assert!(
+        exit.local_modes.contains(LocalModes::ICANON),
+        "expected ICANON restored, got {:?}",
+        exit.local_modes
+    );
+    assert!(
+        exit.local_modes.contains(LocalModes::ISIG),
+        "expected ISIG restored, got {:?}",
+        exit.local_modes
+    );
+    assert!(
+        exit.local_modes.contains(LocalModes::ECHO),
+        "expected ECHO restored, got {:?}",
+        exit.local_modes
+    );
+}
