@@ -51,10 +51,10 @@ impl JenkinsClient {
 
         for build in builds {
             if build_matches_upstream(build, upstream, &base_path) {
-                if let Some(url) = build["url"].as_str() {
+                if let Some(build_url) = self.resolve_downstream_build_url(&job_url, build) {
                     return Ok(Some(DownstreamBuild {
                         job: job.clone(),
-                        build_url: url.to_string(),
+                        build_url,
                     }));
                 }
             }
@@ -64,7 +64,7 @@ impl JenkinsClient {
     }
 
     async fn resolve_downstream_job_url(&self, job: &DownstreamJobLink) -> Result<Option<String>, anyhow::Error> {
-        Ok(Some(self.absolute_jenkins_url(&job.href)))
+        Ok(self.resolve_configured_job_url(&job.href))
     }
 }
 

@@ -16,7 +16,7 @@ impl JenkinsClient {
         Ok(url)
     }
 
-    fn resolve_configured_url(&self, raw_url: &str) -> Option<String> {
+    pub(super) fn resolve_configured_url(&self, raw_url: &str) -> Option<String> {
         let base = self.base_url_with_trailing_slash().ok()?;
         let base_path = base.path(); // always ends with '/'
 
@@ -32,7 +32,22 @@ impl JenkinsClient {
             }
             return Some(joined.to_string());
         } else {
-            return base.join(raw_url).ok().map(|url| url.to_string());
+            // Avoid duplicating a non-job context prefix on relative links (e.g. `jenkins/job/stage/`
+            // under `/jenkins`), while keeping standard relative `job/...` / `view/...` paths intact.
+            let candidate = if base_path != "/" && !raw_url.starts_with("job/") && !raw_url.starts_with("view/") {
+                let rel_prefix = base_path.trim_start_matches('/');
+                match raw_url.strip_prefix(rel_prefix) {
+                    Some(rest)
+                        if rest.starts_with("job/") || rest.starts_with("view/") || rest.starts_with("queue/") =>
+                    {
+                        rest
+                    }
+                    _ => raw_url,
+                }
+            } else {
+                raw_url
+            };
+            return base.join(candidate).ok().map(|url| url.to_string());
         };
 
         // Rebase absolute URLs onto the configured base_url origin so Authorization/Cookie
@@ -49,14 +64,27 @@ impl JenkinsClient {
         Some(target.to_string())
     }
 
-    pub(super) fn absolute_jenkins_url(&self, href: &str) -> String {
-        self.resolve_configured_url(href).unwrap_or_else(|| format_url(href))
-    }
-
     pub(super) fn configured_base_path(&self) -> String {
         self.base_url_with_trailing_slash()
             .map(|url| url.path().to_string())
             .unwrap_or_else(|_| "/".to_string())
+    }
+
+    fn resolve_configured_relative_path(&self, raw_url: &str) -> Option<(Url, String)> {
+        let base = self.base_url_with_trailing_slash().ok()?;
+        let base_path = base.path();
+        let rebased = self.resolve_configured_url(raw_url)?;
+        let mut parsed = Url::parse(&rebased).ok()?;
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        if parsed.scheme() != base.scheme() || parsed.host_str() != base.host_str() || parsed.port() != base.port() {
+            return None;
+        }
+        if base_path != "/" && !parsed.path().starts_with(base_path) {
+            return None;
+        }
+        let rel = strip_context_path_from_abs_path(parsed.path(), base_path).to_string();
+        Some((base, rel))
     }
 
     pub(super) fn upstream_job_path_from_build(
@@ -87,6 +115,37 @@ impl JenkinsClient {
             }
         }
         polled_rel
+    }
+
+    pub(super) fn resolve_configured_job_url(&self, href: &str) -> Option<String> {
+        let (base, rel) = self.resolve_configured_relative_path(href)?;
+        let canonical = canonical_jenkins_job_path(&rel)?;
+        base.join(&canonical)
+            .ok()
+            .map(|url| url.to_string().trim_end_matches('/').to_string())
+    }
+
+    pub(super) fn resolve_downstream_build_url(&self, job_url: &str, build: &JsonValue) -> Option<String> {
+        let normalized_job_url = job_url.trim_end_matches('/');
+        if let Some(number) = build["number"].as_u64() {
+            return Some(format_url(&format!("{normalized_job_url}/{number}")));
+        }
+
+        // URL-only compatibility fallback when `number` is absent:
+        // rebase onto the configured origin/context and verify it matches this exact job + numeric build ID.
+        let raw_url = build["url"].as_str()?;
+        let (base, rel) = self.resolve_configured_relative_path(raw_url)?;
+        let (job_part, number_part) = rel.trim_matches('/').rsplit_once('/')?;
+        if number_part.is_empty() || !number_part.chars().all(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+        let number = number_part.parse::<u64>().ok()?;
+        let canonical_job = canonical_jenkins_job_path(job_part)?;
+        let expected_job_url = base.join(&canonical_job).ok()?;
+        if expected_job_url.as_str().trim_end_matches('/') != normalized_job_url {
+            return None;
+        }
+        Some(format_url(&format!("{normalized_job_url}/{number}")))
     }
 
     pub(super) fn queue_item_api_url(&self, queue_id: u64) -> Result<String, anyhow::Error> {
