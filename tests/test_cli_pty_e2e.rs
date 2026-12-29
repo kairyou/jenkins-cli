@@ -30,6 +30,21 @@ fn read_jenkins_entries(home: &IsolatedHome) -> (String, Vec<toml::Value>) {
     (raw, entries)
 }
 
+fn projects_json(jobs: &[(&str, &str, String)]) -> String {
+    let items: Vec<serde_json::Value> = jobs
+        .iter()
+        .map(|(name, display_name, url)| {
+            serde_json::json!({
+                "name": name,
+                "displayName": display_name,
+                "url": url,
+                "_class": "hudson.model.FreeStyleProject"
+            })
+        })
+        .collect();
+    serde_json::json!({ "jobs": items }).to_string()
+}
+
 #[tokio::test]
 async fn pty_select_second_account_for_duplicate_url_uses_its_auth_and_persists_only_second_entry() {
     let home = IsolatedHome::new();
@@ -158,6 +173,239 @@ name = "release"
         Some("jwt_token=bob-rotated; other=keep-beta"),
         "config:\n{raw}"
     );
+}
+
+#[tokio::test]
+async fn pty_param_source_ctrl_c_returns_to_project_menu_and_refetches_projects_without_building() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+
+    home.write_config(&format!(
+        r#"[config]
+locale = "en-US"
+check_update = false
+
+[[jenkins]]
+name = "single-service"
+url = "{root}"
+user = "ci-user"
+token = "ci-token"
+"#
+    ));
+
+    let projects_body = projects_json(&[
+        ("alpha", "Alpha Project", format!("{root}/job/alpha/")),
+        ("beta", "Beta Project", format!("{root}/job/beta/")),
+    ]);
+
+    let mut handler = move |req: &CapturedRequest| {
+        if req.method == "GET" && req.path.starts_with("/api/json?tree=") {
+            MockResponse::ok(projects_body.clone())
+        } else if req.method == "GET" && req.path == "/job/alpha/config.xml" {
+            MockResponse::ok("<project></project>")
+        } else {
+            MockResponse::status(
+                "500 Internal Server Error",
+                format!("unexpected request: {}", req.request_line),
+            )
+        }
+    };
+
+    let mut session = PtySession::spawn(&home, &[], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "initial project menu",
+            &[
+                "Select a project to deploy",
+                "Alpha Project (alpha)",
+                "Beta Project (beta)",
+            ],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Select the default first project (`alpha`) -> enters parameter source menu.
+    session.send_bytes(b"\r").await;
+    session
+        .wait_for_prompt_ready(
+            "parameter source menu",
+            &["Select parameter source", "Re-enter parameters", "Manage presets"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Press single Ctrl+C in parameter source menu -> returns to project menu and re-fetches projects.
+    session.send_bytes(b"\x03").await;
+    session
+        .wait_for_prompt_ready(
+            "project menu after Ctrl+C back",
+            &[
+                "Select a project to deploy",
+                "Alpha Project (alpha)",
+                "Beta Project (beta)",
+            ],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Exit cleanly via vim Esc -> redraw -> q (avoids hitting the 500ms double-Ctrl+C force-exit window).
+    session
+        .quit_fuzzy_select_via_vim(
+            "exit project menu",
+            "Select a project to deploy",
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
+    assert_eq!(exit.recorded.len(), 3);
+    assert_eq!(exit.recorded[0].method, "GET");
+    assert!(exit.recorded[0].path.starts_with("/api/json?tree="));
+    assert_eq!(
+        (exit.recorded[1].method.as_str(), exit.recorded[1].path.as_str()),
+        ("GET", "/job/alpha/config.xml")
+    );
+    assert_eq!(exit.recorded[2].method, "GET");
+    assert!(exit.recorded[2].path.starts_with("/api/json?tree="));
+    assert!(
+        exit.recorded.iter().all(|req| req.method != "POST"),
+        "must never trigger a build"
+    );
+}
+
+#[tokio::test]
+async fn pty_project_menu_returns_to_service_menu_and_allows_reselecting_service_without_post() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+
+    home.write_config(&format!(
+        r#"[config]
+locale = "en-US"
+check_update = false
+
+[[jenkins]]
+name = "svc-alpha"
+url = "{root}/alpha"
+user = "user-a"
+token = "token-a"
+
+[[jenkins]]
+name = "svc-beta"
+url = "{root}/beta"
+user = "user-b"
+token = "token-b"
+"#
+    ));
+
+    let alpha_projects = projects_json(&[("job-a", "Job Alpha", format!("{root}/alpha/job/job-a/"))]);
+    let beta_projects = projects_json(&[("job-b", "Job Beta", format!("{root}/beta/job/job-b/"))]);
+
+    let mut handler = move |req: &CapturedRequest| {
+        if req.method == "GET" && req.path.starts_with("/alpha/api/json?tree=") {
+            MockResponse::ok(alpha_projects.clone())
+        } else if req.method == "GET" && req.path.starts_with("/beta/api/json?tree=") {
+            MockResponse::ok(beta_projects.clone())
+        } else {
+            MockResponse::status(
+                "500 Internal Server Error",
+                format!("unexpected request: {}", req.request_line),
+            )
+        }
+    };
+
+    let mut session = PtySession::spawn(&home, &[], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "initial service menu",
+            &["Select Jenkins service", "svc-alpha", "svc-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Select first service (`svc-alpha`).
+    session.send_bytes(b"\r").await;
+    session
+        .wait_for_prompt_ready(
+            "svc-alpha project menu",
+            &["Select a project to deploy", "Job Alpha (job-a)"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Single Ctrl+C in project menu returns to the service selection menu.
+    session.send_bytes(b"\x03").await;
+    session
+        .wait_for_prompt_ready(
+            "service menu after backing out from project menu",
+            &["Select Jenkins service", "svc-alpha", "svc-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Re-select the second service (`svc-beta`) and verify its project list loads.
+    session.send_bytes(b"\t").await;
+    session
+        .wait_for_prompt_ready("move selection to svc-beta", &["svc-beta"], &mut server, &mut handler)
+        .await;
+    session.send_bytes(b"\r").await;
+    session
+        .wait_for_prompt_ready(
+            "svc-beta project menu",
+            &["Select a project to deploy", "Job Beta (job-b)"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Back out to service menu then quit cleanly using vim Esc -> redraw -> q.
+    session
+        .quit_fuzzy_select_via_vim(
+            "back from svc-beta project menu",
+            "Select a project to deploy",
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session
+        .wait_for_prompt_ready(
+            "service menu before final quit",
+            &["Select Jenkins service", "svc-alpha", "svc-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session
+        .quit_fuzzy_select_via_vim("quit service menu", "Select Jenkins service", &mut server, &mut handler)
+        .await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
+    assert_eq!(exit.recorded.len(), 2);
+    assert_eq!(exit.recorded[0].method, "GET");
+    assert!(exit.recorded[0].path.starts_with("/alpha/api/json?tree="));
+    assert_eq!(
+        exit.recorded[0].header("authorization"),
+        Some(basic_auth_header("user-a", "token-a").as_str())
+    );
+    assert_eq!(exit.recorded[1].method, "GET");
+    assert!(exit.recorded[1].path.starts_with("/beta/api/json?tree="));
+    assert_eq!(
+        exit.recorded[1].header("authorization"),
+        Some(basic_auth_header("user-b", "token-b").as_str())
+    );
+    assert!(exit.recorded.iter().all(|req| req.method != "POST"));
 }
 
 #[tokio::test]
