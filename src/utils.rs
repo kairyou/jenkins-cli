@@ -38,6 +38,41 @@ pub fn simplify_url(url: &str) -> String {
     PROTOCOL_RE.replace(url.trim_end_matches('/'), "").to_string()
 }
 
+/// Parse a hierarchical `http://` or `https://` URL that has a host.
+/// Rejects schemeless strings such as `host:8080/path` that `url::Url::parse` treats as opaque URIs.
+pub(crate) fn parse_http_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && !parsed.cannot_be_a_base() && parsed.has_host() {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn same_http_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+pub(crate) fn normalized_path_segments(url: &Url) -> Vec<&str> {
+    url.path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_job_path_segments(segments: &[&str]) -> bool {
+    !segments.is_empty()
+        && segments.len().is_multiple_of(2)
+        && segments
+            .chunks_exact(2)
+            .all(|pair| pair[0] == "job" && !pair[1].is_empty())
+}
+
+pub(crate) fn raw_urls_match_exact(a: &str, b: &str) -> bool {
+    let trimmed_a = a.trim().trim_end_matches('/');
+    let trimmed_b = b.trim().trim_end_matches('/');
+    !trimmed_a.is_empty() && trimmed_a == trimmed_b
+}
+
 /// Enable debug logging when JENKINS_DEBUG is set.
 pub fn debug_enabled() -> bool {
     std::env::var("JENKINS_DEBUG").is_ok()

@@ -10,7 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use toml_edit::{value, DocumentMut};
-use url::Url;
 
 use crate::i18n::macros::t;
 use crate::i18n::I18n;
@@ -19,7 +18,10 @@ use crate::migrations::migrate_config_yaml_to_toml;
 use crate::models::{Config, GlobalConfig, JenkinsConfig};
 use crate::prompt;
 
-use crate::utils::clear_screen;
+use crate::utils::{
+    clear_screen, is_job_path_segments, normalized_path_segments, parse_http_url, raw_urls_match_exact,
+    same_http_origin,
+};
 
 pub const CONFIG_FILE: &str = ".jenkins.toml";
 pub const DATA_DIR_NAME: &str = ".jenkins-cli";
@@ -65,35 +67,13 @@ enum ServiceUrlMatch {
     Exact,
 }
 
-fn normalized_path_segments(url: &Url) -> Vec<&str> {
-    url.path_segments()
-        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
-        .unwrap_or_default()
-}
-
-fn is_job_path_segments(segments: &[&str]) -> bool {
-    !segments.is_empty()
-        && segments.len().is_multiple_of(2)
-        && segments
-            .chunks_exact(2)
-            .all(|pair| pair[0] == "job" && !pair[1].is_empty())
-}
-
 fn match_service_url(input_url: &str, candidate_url: &str) -> Option<ServiceUrlMatch> {
-    let (Ok(input), Ok(candidate)) = (Url::parse(input_url), Url::parse(candidate_url)) else {
+    let (Some(input), Some(candidate)) = (parse_http_url(input_url), parse_http_url(candidate_url)) else {
         // Never strip scheme/protocol when URL parsing fails; only allow exact raw match.
-        let input_trimmed = input_url.trim().trim_end_matches('/');
-        let cand_trimmed = candidate_url.trim().trim_end_matches('/');
-        if !input_trimmed.is_empty() && input_trimmed == cand_trimmed {
-            return Some(ServiceUrlMatch::Exact);
-        }
-        return None;
+        return raw_urls_match_exact(input_url, candidate_url).then_some(ServiceUrlMatch::Exact);
     };
 
-    if input.scheme() != candidate.scheme()
-        || input.host_str() != candidate.host_str()
-        || input.port_or_known_default() != candidate.port_or_known_default()
-    {
+    if !same_http_origin(&input, &candidate) {
         return None;
     }
 

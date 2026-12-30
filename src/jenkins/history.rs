@@ -12,7 +12,10 @@ use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
 use crate::migrations::{migrate_history, CURRENT_HISTORY_VERSION};
 use crate::prompt;
-use crate::utils::{self, current_timestamp};
+use crate::utils::{
+    self, current_timestamp, is_job_path_segments, normalized_path_segments, parse_http_url, raw_urls_match_exact,
+    same_http_origin,
+};
 
 pub const HISTORY_FILE: &str = "history.toml";
 
@@ -68,7 +71,7 @@ impl History {
     #[doc(hidden)]
     fn matches_entry(entry: &HistoryEntry, info: &HistoryEntry) -> bool {
         // println!("matches_entry: {:?}, {:?}", entry, info);
-        entry.job_url == info.job_url && entry.name == info.name
+        urls_match_exact(&entry.job_url, &info.job_url) && entry.name == info.name
     }
 
     pub fn new() -> Result<Self> {
@@ -155,11 +158,9 @@ impl History {
     /// get the history item by the job_url and name
     #[doc(hidden)]
     pub fn get_history(&self, info: &HistoryEntry, base_url: &str) -> Option<HistoryEntry> {
-        // self.entries.iter().find(|e| Self::matches_entry(e, info)).cloned()
-        let input_url = utils::simplify_url(base_url);
         self.entries
             .iter()
-            .filter(|e| e.job_url.contains(&input_url))
+            .filter(|e| job_url_belongs_to_scope(&e.job_url, base_url))
             .find(|e| Self::matches_entry(e, info))
             .cloned()
     }
@@ -173,9 +174,11 @@ impl History {
     /// get recent history items sorted by timestamp (newest first)
     #[doc(hidden)]
     pub fn get_recent_histories(&self, base_url: &str, limit: Option<usize>) -> Vec<&HistoryEntry> {
-        let input_url = utils::simplify_url(base_url);
-
-        let mut items: Vec<&HistoryEntry> = self.entries.iter().filter(|e| e.job_url.contains(&input_url)).collect();
+        let mut items: Vec<&HistoryEntry> = self
+            .entries
+            .iter()
+            .filter(|e| job_url_belongs_to_scope(&e.job_url, base_url))
+            .collect();
 
         // Sort by created_at (newest first)
         items.sort_by(|a, b| {
@@ -405,10 +408,9 @@ impl History {
         T: AsRef<str>,
     {
         let set: HashSet<&str> = existing_projects.iter().map(|p| p.as_ref()).collect();
-        let input_url = utils::simplify_url(base_url);
         let mut removed_names = Vec::new();
         self.entries.retain(|entry| {
-            let url_matches = entry.job_url.contains(&input_url);
+            let url_matches = job_url_belongs_to_scope(&entry.job_url, base_url);
             let keep = !url_matches || set.contains(entry.name.as_str());
             if !keep {
                 removed_names.push(entry.name.clone());
@@ -420,4 +422,50 @@ impl History {
         }
         Ok(removed_names)
     }
+}
+
+fn urls_match_exact(a: &str, b: &str) -> bool {
+    let (Some(parsed_a), Some(parsed_b)) = (parse_http_url(a), parse_http_url(b)) else {
+        return raw_urls_match_exact(a, b);
+    };
+
+    same_http_origin(&parsed_a, &parsed_b)
+        && parsed_a.query() == parsed_b.query()
+        && normalized_path_segments(&parsed_a) == normalized_path_segments(&parsed_b)
+}
+
+fn job_url_belongs_to_scope(entry_job_url: &str, scope_url: &str) -> bool {
+    let (Some(entry), Some(scope)) = (parse_http_url(entry_job_url), parse_http_url(scope_url)) else {
+        // Conservative fallback for schemeless/non-HTTP(S) legacy values: exact raw match only,
+        // never prefix-match or assume a scheme.
+        return raw_urls_match_exact(entry_job_url, scope_url);
+    };
+
+    if !same_http_origin(&entry, &scope) {
+        return false;
+    }
+
+    if scope.query().is_some() && entry.query() != scope.query() {
+        return false;
+    }
+
+    let entry_segs = normalized_path_segments(&entry);
+    let scope_segs = normalized_path_segments(&scope);
+
+    if entry_segs == scope_segs {
+        return true;
+    }
+
+    // When `scope_url` itself is a Job URL (contains a `job` segment), require an exact job match.
+    if scope_segs.contains(&"job") {
+        return false;
+    }
+
+    let Some(remaining) = entry_segs.strip_prefix(scope_segs.as_slice()) else {
+        return false;
+    };
+
+    // Standard Jenkins job URLs under the service context path (including nested folders),
+    // plus legacy single-segment URLs without `/job/` directly under the service root.
+    is_job_path_segments(remaining) || (!entry_segs.contains(&"job") && remaining.len() == 1)
 }
