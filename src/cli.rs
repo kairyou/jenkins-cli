@@ -488,14 +488,18 @@ async fn menu(
     let (job, job_url, user_params, preset_identity, used_preset_name) = 'project: loop {
         // Step 1: Select project
         steps.enter_project();
-        let job = match get_project(&client, &jenkins_config, history.as_mut(), &mut presets).await {
-            Some(j) => j,
-            None => {
+        let job = match get_project(&client, &jenkins_config, history.as_ref()).await {
+            ProjectSelection::Selected(j) => j,
+            ProjectSelection::Back => {
                 // Ctrl+C pressed
                 if let Some(return_service) = handle_menu_back(&mut steps) {
                     return return_service;
                 }
                 continue;
+            }
+            ProjectSelection::Empty => {
+                println!("{}", t!("no-projects-available").yellow());
+                return false;
             }
         };
         let relative_path = job.url.split("/job/").skip(1).collect::<Vec<&str>>().join("/job/");
@@ -698,16 +702,21 @@ async fn menu(
     false
 }
 
+enum ProjectSelection {
+    Selected(jenkins::JenkinsJob),
+    Back,
+    Empty,
+}
+
 /// Get project information from URL or selection
 async fn get_project(
     client: &std::sync::Arc<tokio::sync::RwLock<JenkinsClient>>,
     jenkins_config: &JenkinsConfig,
-    mut history: Option<&mut History>,
-    presets: &mut PresetStore,
-) -> Option<jenkins::JenkinsJob> {
+    history: Option<&History>,
+) -> ProjectSelection {
     if jenkins_config.url.contains("/job/") {
         match client.read().await.get_project(&jenkins_config.url).await {
-            Ok(job) => Some(job),
+            Ok(job) => ProjectSelection::Selected(job),
             Err(e) => {
                 eprintln!("{}: {}", t!("get-project-failed"), e);
                 std::process::exit(1);
@@ -725,46 +734,25 @@ async fn get_project(
             }
         };
         let mut projects = filter_projects(projects, jenkins_config);
-
-        // Clean up obsolete history entries
-        let project_names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
-        if let Some(history) = history.as_deref_mut() {
-            match history.cleanup_obsolete_projects(&project_names, &jenkins_config.url) {
-                Ok(removed) => {
-                    if !removed.is_empty() {
-                        println!(
-                            "{}",
-                            t!("history-cleanup", "count" => removed.len().to_string(), "names" => removed.join(", "))
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("{}", t!("history-cleanup-error", "error" => e.to_string()));
-                }
-            }
+        if projects.is_empty() {
+            return ProjectSelection::Empty;
         }
 
-        match presets.cleanup_obsolete_projects(&project_names, &jenkins_config.url) {
-            Ok(removed) => {
-                if !removed.is_empty() {
-                    println!(
-                        "{}",
-                        t!("preset-cleanup", "count" => removed.len().to_string(), "names" => removed.join(", "))
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("{}", t!("preset-cleanup-error", "error" => e.to_string()));
-            }
-        }
-
+        // Get recent histories among visible projects and reorder them to the front when enabled.
         if let Some(history) = history {
-            // Get recent histories and reorder projects based on them
-            let recent_histories = history.get_recent_histories(&jenkins_config.url, Some(5));
+            let visible_names: std::collections::HashSet<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+            let mut seen_recent = std::collections::HashSet::new();
+            let recent_visible: Vec<&str> = history
+                .get_recent_histories(&jenkins_config.url, None)
+                .into_iter()
+                .map(|entry| entry.name.as_str())
+                .filter(|name| visible_names.contains(name) && seen_recent.insert(*name))
+                .take(5)
+                .collect();
 
-            // Promote recent projects to the front
-            for history_entry in recent_histories.iter().rev() {
-                if let Some(position) = projects.iter().position(|p| p.name == history_entry.name) {
+            // Promote recent visible projects to the front
+            for name in recent_visible.into_iter().rev() {
+                if let Some(position) = projects.iter().position(|p| p.name == name) {
                     if position > 0 {
                         // Remove the project and insert it at the front
                         let project = projects.remove(position);
@@ -773,7 +761,6 @@ async fn get_project(
                 }
             }
         }
-
         // println!("latest build: {}, {:?}", latest_index, latest_history);
 
         // Select project
@@ -800,9 +787,9 @@ async fn get_project(
         match selection {
             Some(idx) => {
                 let job = projects.get(idx).expect(&t!("select-project-failed"));
-                Some(job.clone())
+                ProjectSelection::Selected(job.clone())
             }
-            None => None, // Ctrl+C pressed - go back
+            None => ProjectSelection::Back, // Ctrl+C pressed - go back
         }
     }
 }

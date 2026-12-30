@@ -135,6 +135,136 @@ async fn verify_disabled_history_menu_flow(home: &IsolatedHome, server: &mut Moc
 }
 
 #[tokio::test]
+async fn pty_filtered_or_partial_project_list_preserves_hidden_history_and_presets_and_keeps_recent_order() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let service_url = format!("{root}/jenkins");
+    let sibling_url = format!("{root}/jenkins-staging");
+
+    // Combine `includes` and `excludes` so both filter directions are exercised alongside partial responses.
+    home.write_config(&format!(
+        r#"[config]
+locale = "en-US"
+check_update = false
+
+[[jenkins]]
+name = "ctx-service"
+url = "{service_url}"
+user = "ci-user"
+token = "ci-token"
+includes = ["^(alpha|beta|hidden-1)$"]
+excludes = ["hidden"]
+"#
+    ));
+
+    // Seed 6 hidden/unreturned entries newer than `beta` so top-5 visible recent filtering is verified,
+    // plus a sibling `/jenkins-staging/job/alpha` entry even newer to verify cross-service isolation.
+    let alpha_url = format!("{service_url}/job/alpha");
+    let beta_url = format!("{service_url}/job/beta");
+    let hidden_url = format!("{service_url}/job/hidden-1");
+    let non_included_url = format!("{service_url}/job/not-included");
+    let unreturned_urls: Vec<String> = (1..=4)
+        .map(|idx| format!("{service_url}/job/unreturned-{idx}"))
+        .collect();
+    let sibling_alpha_url = format!("{sibling_url}/job/alpha");
+    let original_history = build_history_toml(&[
+        (&alpha_url, "alpha", 1000, None),
+        (&beta_url, "beta", 2000, None),
+        (&hidden_url, "hidden-1", 3001, None),
+        (&non_included_url, "not-included", 3002, None),
+        (&unreturned_urls[0], "unreturned-1", 3003, None),
+        (&unreturned_urls[1], "unreturned-2", 3004, None),
+        (&unreturned_urls[2], "unreturned-3", 3005, None),
+        (&unreturned_urls[3], "unreturned-4", 3006, None),
+        (&sibling_alpha_url, "alpha", 9999, None),
+    ]);
+    let original_presets = build_presets_toml(
+        &service_url,
+        &[
+            (&hidden_url, "hidden-1", "release"),
+            (&non_included_url, "not-included", "staging"),
+            (&unreturned_urls[0], "unreturned-1", "hotfix"),
+        ],
+    );
+    home.write_presets(&original_presets);
+    fs::write(home.data_dir().join("history.toml"), &original_history).expect("seed history.toml");
+
+    let projects_body = projects_json(&[
+        ("alpha", "Alpha Project", format!("{service_url}/job/alpha/")),
+        ("beta", "Beta Project", format!("{service_url}/job/beta/")),
+        ("hidden-1", "Hidden App", format!("{service_url}/job/hidden-1/")),
+        (
+            "not-included",
+            "Excluded By Includes",
+            format!("{service_url}/job/not-included/"),
+        ),
+    ]);
+
+    let mut handler = move |req: &CapturedRequest| {
+        if req.method == "GET" && req.path.starts_with("/jenkins/api/json?tree=") {
+            MockResponse::ok(projects_body.clone())
+        } else {
+            MockResponse::status(
+                "500 Internal Server Error",
+                format!("unexpected request: {}", req.request_line),
+            )
+        }
+    };
+
+    let mut session = PtySession::spawn(&home, &[], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "filtered project menu",
+            &[
+                "Select a project to deploy",
+                "Beta Project (beta)",
+                "Alpha Project (alpha)",
+            ],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    let menu_plain = session.new_plain_output();
+    assert!(
+        !menu_plain.contains("Hidden App") && !menu_plain.contains("Excluded By Includes"),
+        "filtered projects must be hidden from menu:\n{menu_plain}"
+    );
+    let beta_pos = menu_plain
+        .find("Beta Project (beta)")
+        .expect("beta should appear in menu");
+    let alpha_pos = menu_plain
+        .find("Alpha Project (alpha)")
+        .expect("alpha should appear in menu");
+    assert!(
+        beta_pos < alpha_pos,
+        "beta (newer visible entry in /jenkins) must appear before alpha even with 6 newer hidden/unreturned entries and sibling /jenkins-staging:\n{menu_plain}"
+    );
+
+    session
+        .quit_fuzzy_select_via_vim(
+            "exit filtered project menu",
+            "Select a project to deploy",
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_clean_exit_and_terminal_restored(&exit);
+    assert!(exit.recorded.iter().all(|req| req.method == "GET"));
+    assert_eq!(
+        fs::read_to_string(home.data_dir().join("history.toml")).unwrap(),
+        original_history
+    );
+    assert_eq!(
+        fs::read_to_string(home.data_dir().join("presets.toml")).unwrap(),
+        original_presets
+    );
+}
+
+#[tokio::test]
 async fn pty_menu_respects_enable_history_disabled_without_creating_or_using_history_while_keeping_presets() {
     let mut server = MockJenkinsServer::start().await;
     let root = server.url().to_string();
