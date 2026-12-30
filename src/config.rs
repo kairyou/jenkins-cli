@@ -13,6 +13,7 @@ use crate::i18n::I18n;
 use crate::jenkins::cookie::CookieStore;
 use crate::migrations::migrate_config_yaml_to_toml;
 use crate::models::{Config, GlobalConfig, JenkinsConfig};
+use crate::persistence::lock::FileLock;
 use crate::persistence::{
     atomic_write_file, create_file_if_absent, ensure_private_dir, format_toml_parse_error, path_exists,
     read_regular_file_to_string,
@@ -39,8 +40,8 @@ pub(crate) struct CookiePersistTarget {
 }
 
 impl CookiePersistTarget {
-    fn from_config_entry(index: usize, entry: &JenkinsConfig) -> Self {
-        let allowed_keys = entry
+    fn allowed_keys_from_entry(entry: &JenkinsConfig) -> Option<HashSet<String>> {
+        entry
             .cookie_refresh
             .as_ref()
             .filter(|refresh| !refresh.cookie_updates.is_empty())
@@ -48,14 +49,16 @@ impl CookiePersistTarget {
             .or_else(|| {
                 let keys = CookieStore::parse_cookie_keys(&entry.cookie);
                 (!keys.is_empty()).then_some(keys)
-            });
+            })
+    }
 
+    fn from_config_entry(index: usize, entry: &JenkinsConfig) -> Self {
         Self {
             index,
             url: entry.url.clone(),
             name: entry.name.clone(),
             user: entry.user.clone(),
-            allowed_keys,
+            allowed_keys: Self::allowed_keys_from_entry(entry),
         }
     }
 }
@@ -341,6 +344,21 @@ pub(crate) fn persist_cookie_updates_for_target(
     persist_cookie_updates_in_file(&config_path, target, allowed_updates)
 }
 
+fn set_table_cookie_preserving_decor(table: &mut toml_edit::Table, cookie: impl Into<String>) {
+    let cookie = cookie.into();
+    if let Some(existing_val) = table.get("cookie").and_then(|item| item.as_value()) {
+        let mut updated = toml_edit::Value::from(cookie);
+        *updated.decor_mut() = existing_val.decor().clone();
+        table["cookie"] = toml_edit::Item::Value(updated);
+    } else {
+        table["cookie"] = value(cookie);
+    }
+}
+
+fn entry_matches_target_identity(entry: &JenkinsConfig, target: &CookiePersistTarget) -> bool {
+    urls_match_exact(&entry.url, &target.url) && entry.name == target.name && entry.user == target.user
+}
+
 fn table_matches_target_identity(table: &toml_edit::Table, target: &CookiePersistTarget) -> bool {
     let table_url = table.get("url").and_then(|v| v.as_str()).unwrap_or("");
     let table_name = table.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -348,12 +366,63 @@ fn table_matches_target_identity(table: &toml_edit::Table, target: &CookiePersis
     urls_match_exact(table_url, &target.url) && table_name == target.name && table_user == target.user
 }
 
+enum CookieMutationOutcome {
+    /// Entry not found, identity mismatched, or no effective allowed updates to apply.
+    Skipped,
+    /// Target already holds the desired cookie value; no disk write required.
+    Unchanged,
+    /// Target was mutated in `doc` and must be atomically persisted to disk.
+    Changed,
+}
+
+/// Shared locked critical section for config cookie persistence:
+/// acquires `.jenkins.toml.lock`, re-reads and strictly validates the latest `ConfigFile`
+/// (rejecting syntax and type errors without overwriting), applies the targeted `toml_edit`
+/// mutation, and atomically writes back only when changed.
+fn mutate_config_cookies_locked<F>(config_path: &Path, op: F) -> Result<bool>
+where
+    F: FnOnce(&ConfigFile, &mut DocumentMut) -> Result<CookieMutationOutcome>,
+{
+    if !path_exists(config_path)? {
+        return Ok(false);
+    }
+
+    let _lock = FileLock::acquire(config_path)?;
+    if !path_exists(config_path)? {
+        return Ok(false);
+    }
+
+    let content = read_regular_file_to_string(config_path)?;
+    let parsed_config = if content.trim().is_empty() {
+        ConfigFile::default()
+    } else {
+        toml::from_str::<ConfigFile>(&content)
+            .map_err(|err| anyhow::anyhow!(format_toml_parse_error(config_path, &content, &err)))?
+    };
+    let mut doc = content
+        .parse::<DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("Failed to parse {}: invalid TOML syntax", config_path.display()))?;
+
+    match op(&parsed_config, &mut doc)? {
+        CookieMutationOutcome::Skipped => Ok(false),
+        CookieMutationOutcome::Unchanged => Ok(true),
+        CookieMutationOutcome::Changed => {
+            let rendered = doc.to_string();
+            atomic_write_file(config_path, rendered.as_bytes())?;
+            Ok(true)
+        }
+    }
+}
+
 fn persist_cookie_updates_in_file(
     config_path: &Path,
     target: &CookiePersistTarget,
     allowed_updates: &[(String, String)],
 ) -> Result<bool> {
-    if allowed_updates.is_empty() || !path_exists(config_path)? {
+    let Some(startup_allowed) = target.allowed_keys.as_ref().filter(|keys| !keys.is_empty()) else {
+        return Ok(false);
+    };
+    if !allowed_updates.iter().any(|(key, _)| startup_allowed.contains(key)) {
         return Ok(false);
     }
     if crate::utils::debug_enabled() {
@@ -364,55 +433,62 @@ fn persist_cookie_updates_in_file(
         ));
     }
 
-    let content = read_regular_file_to_string(config_path)?;
-    let mut doc = match content.parse::<DocumentMut>() {
-        Ok(doc) => doc,
-        Err(_) => return Ok(false),
-    };
-
-    let Some(jenkins) = doc["jenkins"].as_array_of_tables_mut() else {
-        return Ok(false);
-    };
-    let Some(table) = jenkins.get_mut(target.index) else {
-        return Ok(false);
-    };
-    if !table_matches_target_identity(table, target) {
-        if crate::utils::debug_enabled() {
-            crate::utils::debug_line(&format!(
-                "[debug] persist_cookie_updates: entry at index={} no longer matches source identity; skipping",
-                target.index
-            ));
+    mutate_config_cookies_locked(config_path, |parsed_config, doc| {
+        let Some(latest_entry) = parsed_config.jenkins.get(target.index) else {
+            return Ok(CookieMutationOutcome::Skipped);
+        };
+        if !entry_matches_target_identity(latest_entry, target) {
+            if crate::utils::debug_enabled() {
+                crate::utils::debug_line(&format!(
+                    "[debug] persist_cookie_updates: entry at index={} no longer matches source identity; skipping",
+                    target.index
+                ));
+            }
+            return Ok(CookieMutationOutcome::Skipped);
         }
-        return Ok(false);
-    }
 
-    let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
-    let existing_map = CookieStore::parse_cookie_map(existing);
-    let mut updated_map = existing_map.clone();
-    for (key, val) in allowed_updates {
-        updated_map.insert(key.clone(), val.clone());
-    }
-    if updated_map == existing_map {
-        return Ok(true);
-    }
+        // Intersect startup-authorized keys with latest on-disk authorized keys to protect user
+        // revocations and CLI `-c` temporary keys while still allowing first-time `cookie_updates`
+        // writes when no `cookie` field exists yet.
+        let Some(latest_allowed) = CookiePersistTarget::allowed_keys_from_entry(latest_entry) else {
+            return Ok(CookieMutationOutcome::Skipped);
+        };
+        let effective_updates: Vec<(&String, &String)> = allowed_updates
+            .iter()
+            .filter(|(key, _)| startup_allowed.contains(key) && latest_allowed.contains(key))
+            .map(|(k, v)| (k, v))
+            .collect();
+        if effective_updates.is_empty() {
+            return Ok(CookieMutationOutcome::Skipped);
+        }
 
-    let merged = CookieStore::cookie_map_to_string(updated_map);
-    table["cookie"] = value(merged);
-    let rendered = doc.to_string();
-    atomic_write_file(config_path, rendered.as_bytes())?;
-    if crate::utils::debug_enabled() {
-        crate::utils::debug_line(&format!(
-            "[debug] persist_cookie_updates: wrote allowed cookie updates for index={}",
-            target.index
-        ));
-    }
-    Ok(true)
+        let Some(jenkins) = doc["jenkins"].as_array_of_tables_mut() else {
+            return Ok(CookieMutationOutcome::Skipped);
+        };
+        let Some(table) = jenkins.get_mut(target.index) else {
+            return Ok(CookieMutationOutcome::Skipped);
+        };
+        if !table_matches_target_identity(table, target) {
+            return Ok(CookieMutationOutcome::Skipped);
+        }
+
+        let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
+        let existing_map = CookieStore::parse_cookie_map(existing);
+        let mut updated_map = existing_map.clone();
+        for (key, val) in effective_updates {
+            updated_map.insert(key.clone(), val.clone());
+        }
+        if updated_map == existing_map {
+            return Ok(CookieMutationOutcome::Unchanged);
+        }
+
+        let merged = CookieStore::cookie_map_to_string(updated_map);
+        set_table_cookie_preserving_decor(table, merged);
+        Ok(CookieMutationOutcome::Changed)
+    })
 }
 
 fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &str) -> Result<bool> {
-    if !path_exists(config_path)? {
-        return Ok(false);
-    }
     if crate::utils::debug_enabled() {
         crate::utils::debug_line(&format!(
             "[debug] persist_cookie_for_url: path={}, url={}",
@@ -421,36 +497,24 @@ fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &
         ));
     }
 
-    let content = read_regular_file_to_string(config_path)?;
-    let mut doc = match content.parse::<DocumentMut>() {
-        Ok(doc) => doc,
-        Err(_) => return Ok(false),
-    };
-
-    let mut updated = false;
-    if let Some(jenkins) = doc["jenkins"].as_array_of_tables_mut() {
-        if let Some(table) = jenkins.iter_mut().find(|table| {
-            table
-                .get("url")
-                .and_then(|v| v.as_str())
-                .is_some_and(|table_url| urls_match_exact(table_url, target_url))
-        }) {
-            let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
-            if existing == cookie {
-                return Ok(true);
+    mutate_config_cookies_locked(config_path, |_parsed_config, doc| {
+        if let Some(jenkins) = doc["jenkins"].as_array_of_tables_mut() {
+            if let Some(table) = jenkins.iter_mut().find(|table| {
+                table
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|table_url| urls_match_exact(table_url, target_url))
+            }) {
+                let existing = table.get("cookie").and_then(|v| v.as_str()).unwrap_or("");
+                if existing == cookie {
+                    return Ok(CookieMutationOutcome::Unchanged);
+                }
+                set_table_cookie_preserving_decor(table, cookie);
+                return Ok(CookieMutationOutcome::Changed);
             }
-            table["cookie"] = value(cookie);
-            updated = true;
         }
-    }
-
-    if updated {
-        let rendered = doc.to_string();
-        atomic_write_file(config_path, rendered.as_bytes())?;
-        return Ok(true);
-    }
-
-    Ok(false)
+        Ok(CookieMutationOutcome::Skipped)
+    })
 }
 
 /// Apply global settings from the global configuration
