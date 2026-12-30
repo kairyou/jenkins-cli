@@ -1,15 +1,24 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::assert_terminal_restored;
-use crate::common::fixtures::{QUEUE_99_API_PATH, QUEUE_99_BLOCKED_JSON, QUEUE_99_CANCEL_PATH};
+use crate::common::fixtures::{
+    BUILD_11_ABORTED_JSON, BUILD_11_API_PATH, BUILD_11_RUNNING_JSON, BUILD_11_STOP_PATH, BUILD_11_SUCCESS_JSON,
+    QUEUE_99_API_PATH, QUEUE_99_BLOCKED_BY_10_JSON, QUEUE_99_BLOCKED_JSON, QUEUE_99_CANCELLED_JSON,
+    QUEUE_99_CANCEL_PATH, QUEUE_99_EXECUTABLE_11_JSON,
+};
 use crate::common::mock_jenkins::{CapturedRequest, MockJenkinsServer, MockResponse};
-use crate::pty::{MockReply, PtySession};
+use crate::pty::{MockReply, PtyExit, PtySession};
 use crate::request_pairs;
-use crate::shared::IsolatedHome;
+use crate::shared::{parse_cookie_header, IsolatedHome};
 
 const CANCEL_PTY_TIMEOUT: Duration = Duration::from_secs(20);
 const FORCE_EXIT_UPPER_BOUND: Duration = Duration::from_secs(3);
 const CANCEL_PROMPT_MARKER: &str = "There is a build in progress. Do you want to cancel it? [y/N]";
+const BUILD_11_LOG_START_0: &str = "/job/example/11/logText/progressiveHtml?start=0";
+const BUILD_11_LOG_START_31: &str = "/job/example/11/logText/progressiveHtml?start=31";
+const BUILD_11_LOG_START_34: &str = "/job/example/11/logText/progressiveHtml?start=34";
 
 const SETUP_PREFIX: &[(&str, &str)] = &[
     ("GET", "/job/example/api/json"),
@@ -101,6 +110,22 @@ fn assert_setup_and_allowed_polling(before: &[CapturedRequest], allowed_poll_get
     );
 }
 
+fn assert_clean_cancelled_exit(exit: &PtyExit) {
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert!(
+        exit.plain_output.contains("Cancelling the build..."),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(
+        exit.plain_output.contains("Build cancelled"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
+    assert_terminal_restored(exit);
+}
+
 async fn wait_for_queue_polling<M, R>(session: &mut PtySession, server: &mut MockJenkinsServer, handler: &mut M)
 where
     M: FnMut(&CapturedRequest) -> R,
@@ -132,6 +157,242 @@ where
         .wait_for_prompt_ready(step_label, &[CANCEL_PROMPT_MARKER], server, handler)
         .await;
     session.recorded_requests().len()
+}
+
+#[tokio::test]
+async fn pty_queue_ctrl_c_decline_resumes_polling_and_completes_build_without_cancelling() {
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let (home, job_url, job_json) = setup_example_job_home(&root);
+
+    let declined = Arc::new(AtomicBool::new(false));
+    let declined_for_mock = Arc::clone(&declined);
+    let mut build_polls = 0usize;
+    let mut handler = move |req: &CapturedRequest| {
+        if let Some(resp) = mock_job_setup(req, &job_json, "/queue/item/99/") {
+            return resp;
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", QUEUE_99_API_PATH) => {
+                if declined_for_mock.load(Ordering::SeqCst) {
+                    MockResponse::ok(QUEUE_99_EXECUTABLE_11_JSON)
+                } else {
+                    MockResponse::ok(QUEUE_99_BLOCKED_BY_10_JSON)
+                }
+            }
+            ("GET", BUILD_11_API_PATH) => {
+                build_polls += 1;
+                if build_polls == 1 {
+                    MockResponse::ok(BUILD_11_RUNNING_JSON)
+                } else {
+                    MockResponse::ok(BUILD_11_SUCCESS_JSON)
+                }
+            }
+            ("GET", BUILD_11_LOG_START_0) => MockResponse::console("<div>Queue resumed step 1</div>\n", 31),
+            ("GET", BUILD_11_LOG_START_31) => MockResponse::console("<div>Build finished ok</div>\n", 59),
+            _ => unexpected_request_response(req),
+        }
+    };
+
+    let mut session = spawn_example_release(&home, &job_url);
+    wait_for_queue_polling(&mut session, &mut server, &mut handler).await;
+    let decline_boundary =
+        trigger_ctrl_c_and_wait_confirm(&mut session, "queue cancel confirm prompt", &mut server, &mut handler).await;
+
+    // Decline cancellation -> polling resumes, promotes to build #11, streams logs, and succeeds.
+    declined.store(true, Ordering::SeqCst);
+    session.send_bytes(b"n").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert_eq!(mutating_requests(&exit.recorded), vec![("POST", "/job/example/build")]);
+    assert_setup_and_allowed_polling(&exit.recorded[..decline_boundary], &[("GET", QUEUE_99_API_PATH)]);
+    assert_eq!(
+        request_pairs(&exit.recorded[decline_boundary..]),
+        vec![
+            ("GET", QUEUE_99_API_PATH),
+            ("GET", BUILD_11_API_PATH),
+            ("GET", BUILD_11_LOG_START_0),
+            ("GET", BUILD_11_API_PATH),
+            ("GET", BUILD_11_LOG_START_31),
+        ]
+    );
+
+    assert!(
+        exit.plain_output.contains("Build URL:"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(
+        exit.plain_output.contains("Queue resumed step 1"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(
+        exit.plain_output.contains("Build finished ok"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(
+        exit.plain_output.contains("Build result: SUCCESS"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(
+        !exit.plain_output.contains("Build cancelled"),
+        "output:\n{}",
+        exit.plain_output
+    );
+
+    let history_raw =
+        std::fs::read_to_string(home.data_dir().join("history.toml")).expect("history.toml should be written");
+    let history_toml: toml::Value = toml::from_str(&history_raw).expect("valid history.toml");
+    let entries = history_toml["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1, "history.toml:\n{history_raw}");
+    assert_eq!(entries[0]["name"].as_str(), Some("example"));
+    assert!(entries[0]["created_at"].as_integer().unwrap_or(0) > 0);
+    assert!(
+        entries[0]["completed_at"].as_integer().unwrap_or(0) > 0,
+        "completed_at should be stamped after resumed build succeeds:\n{history_raw}"
+    );
+    assert_terminal_restored(&exit);
+}
+
+#[tokio::test]
+async fn pty_queue_ctrl_c_confirm_cancels_only_own_queue_item_and_restores_terminal() {
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let (home, job_url, job_json) = setup_example_job_home(&root);
+
+    let mut cancelled = false;
+    let mut handler = move |req: &CapturedRequest| {
+        if let Some(resp) = mock_job_setup(req, &job_json, "/queue/item/99/?test=1") {
+            return resp;
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", QUEUE_99_API_PATH) => {
+                if cancelled {
+                    MockResponse::ok(QUEUE_99_CANCELLED_JSON)
+                } else {
+                    MockResponse::ok(QUEUE_99_BLOCKED_BY_10_JSON)
+                        .with_header("Set-Cookie", "JSESSIONID=rotated-q99; Path=/")
+                }
+            }
+            ("POST", QUEUE_99_CANCEL_PATH) => {
+                cancelled = true;
+                MockResponse::no_content()
+            }
+            _ => unexpected_request_response(req),
+        }
+    };
+
+    let mut session = spawn_example_release(&home, &job_url);
+    wait_for_queue_polling(&mut session, &mut server, &mut handler).await;
+    let confirm_boundary =
+        trigger_ctrl_c_and_wait_confirm(&mut session, "queue cancel confirm prompt", &mut server, &mut handler).await;
+    session.send_bytes(b"y").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_clean_cancelled_exit(&exit);
+
+    assert_eq!(
+        mutating_requests(&exit.recorded),
+        vec![("POST", "/job/example/build"), ("POST", QUEUE_99_CANCEL_PATH)]
+    );
+    assert_setup_and_allowed_polling(&exit.recorded[..confirm_boundary], &[("GET", QUEUE_99_API_PATH)]);
+    assert_eq!(
+        request_pairs(&exit.recorded[confirm_boundary..]),
+        vec![
+            ("GET", QUEUE_99_API_PATH),
+            ("POST", QUEUE_99_CANCEL_PATH),
+            ("GET", QUEUE_99_API_PATH),
+        ]
+    );
+    let cancel_req = &exit.recorded[confirm_boundary + 1];
+    assert_eq!(
+        parse_cookie_header(cancel_req.header("cookie").unwrap_or_default()),
+        vec![("JSESSIONID".to_string(), "rotated-q99".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn pty_running_build_ctrl_c_confirm_stops_only_own_build_and_restores_terminal() {
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let (home, job_url, job_json) = setup_example_job_home(&root);
+
+    let mut stopped = false;
+    let mut handler = move |req: &CapturedRequest| {
+        if let Some(resp) = mock_job_setup(req, &job_json, "/queue/item/99/") {
+            return resp;
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", QUEUE_99_API_PATH) => MockResponse::ok(QUEUE_99_EXECUTABLE_11_JSON),
+            ("GET", BUILD_11_API_PATH) => {
+                if stopped {
+                    MockResponse::ok(BUILD_11_ABORTED_JSON)
+                } else {
+                    MockResponse::ok(BUILD_11_RUNNING_JSON)
+                }
+            }
+            ("GET", BUILD_11_LOG_START_0) => MockResponse::console("<div>Build 11 streaming log</div>\n", 34),
+            ("GET", BUILD_11_LOG_START_34) => MockResponse::console("", 34),
+            ("POST", BUILD_11_STOP_PATH) => {
+                stopped = true;
+                MockResponse::redirect("/done")
+            }
+            ("GET", "/done") => MockResponse::ok("ok"),
+            _ => unexpected_request_response(req),
+        }
+    };
+
+    let mut session = spawn_example_release(&home, &job_url);
+    session
+        .wait_until("running build #11 active", &mut server, &mut handler, |s| {
+            s.new_plain_output().contains("Build 11 streaming log")
+                && count_requests(s.recorded_requests(), "GET", BUILD_11_LOG_START_0) >= 1
+                && s.is_raw_key_mode()
+        })
+        .await;
+
+    let confirm_boundary =
+        trigger_ctrl_c_and_wait_confirm(&mut session, "build cancel confirm prompt", &mut server, &mut handler).await;
+    session.send_bytes(b"y").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_clean_cancelled_exit(&exit);
+    assert!(
+        exit.plain_output.contains("Current build ID: 11"),
+        "output:\n{}",
+        exit.plain_output
+    );
+
+    assert_eq!(
+        mutating_requests(&exit.recorded),
+        vec![("POST", "/job/example/build"), ("POST", BUILD_11_STOP_PATH)]
+    );
+    let before = &exit.recorded[..confirm_boundary];
+    assert_setup_and_allowed_polling(
+        before,
+        &[
+            ("GET", QUEUE_99_API_PATH),
+            ("GET", BUILD_11_API_PATH),
+            ("GET", BUILD_11_LOG_START_0),
+            ("GET", BUILD_11_LOG_START_34),
+        ],
+    );
+    assert_eq!(count_requests(before, "GET", QUEUE_99_API_PATH), 1);
+    assert!(count_requests(before, "GET", BUILD_11_API_PATH) >= 1);
+    assert_eq!(count_requests(before, "GET", BUILD_11_LOG_START_0), 1);
+    assert_eq!(
+        request_pairs(&exit.recorded[confirm_boundary..]),
+        vec![
+            ("GET", BUILD_11_API_PATH),
+            ("POST", BUILD_11_STOP_PATH),
+            ("GET", "/done"),
+            ("GET", BUILD_11_API_PATH),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -209,4 +470,82 @@ async fn pty_ctrl_c_during_cancelling_forces_immediate_exit_while_cancel_post_is
         vec![("GET", QUEUE_99_API_PATH), ("POST", QUEUE_99_CANCEL_PATH)]
     );
     assert_terminal_restored(&exit);
+}
+
+#[tokio::test]
+async fn pty_decline_then_second_ctrl_c_confirm_cancels_after_confirmed_resume() {
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let (home, job_url, job_json) = setup_example_job_home(&root);
+
+    let mut cancelled = false;
+    let mut handler = move |req: &CapturedRequest| {
+        if let Some(resp) = mock_job_setup(req, &job_json, "/queue/item/99/") {
+            return resp;
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", QUEUE_99_API_PATH) => {
+                if cancelled {
+                    MockResponse::ok(QUEUE_99_CANCELLED_JSON)
+                } else {
+                    MockResponse::ok(QUEUE_99_BLOCKED_BY_10_JSON)
+                }
+            }
+            ("POST", QUEUE_99_CANCEL_PATH) => {
+                cancelled = true;
+                MockResponse::no_content()
+            }
+            _ => unexpected_request_response(req),
+        }
+    };
+
+    let mut session = spawn_example_release(&home, &job_url);
+    wait_for_queue_polling(&mut session, &mut server, &mut handler).await;
+
+    // 1st Ctrl+C -> capture exact boundary and queue GET count right before sending `n`.
+    let first_decline_boundary =
+        trigger_ctrl_c_and_wait_confirm(&mut session, "first cancel confirm prompt", &mut server, &mut handler).await;
+    let queue_gets_before_decline = count_requests(session.recorded_requests(), "GET", QUEUE_99_API_PATH);
+    session.send_bytes(b"n").await;
+
+    // Wait for a newly rendered queue spinner and a new queue poll after `n` (proves polling resumed).
+    session
+        .wait_until("resumed queue polling after decline", &mut server, &mut handler, |s| {
+            s.new_plain_output().contains("Task is in queue")
+                && count_requests(s.recorded_requests(), "GET", QUEUE_99_API_PATH) > queue_gets_before_decline
+                && s.is_raw_key_mode()
+        })
+        .await;
+
+    // 2nd Ctrl+C -> must render a fresh confirmation prompt from the post-keypress cursor, then confirm `y`.
+    let second_confirm_boundary =
+        trigger_ctrl_c_and_wait_confirm(&mut session, "second cancel confirm prompt", &mut server, &mut handler).await;
+    session.send_bytes(b"y").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_clean_cancelled_exit(&exit);
+    assert!(
+        !exit.plain_output.contains("exiting immediately"),
+        "second single Ctrl+C after resume should prompt, not force exit:\n{}",
+        exit.plain_output
+    );
+
+    assert_eq!(
+        mutating_requests(&exit.recorded),
+        vec![("POST", "/job/example/build"), ("POST", QUEUE_99_CANCEL_PATH)]
+    );
+    assert_setup_and_allowed_polling(&exit.recorded[..first_decline_boundary], &[("GET", QUEUE_99_API_PATH)]);
+    let between = request_pairs(&exit.recorded[first_decline_boundary..second_confirm_boundary]);
+    assert!(
+        !between.is_empty() && between.iter().all(|pair| *pair == ("GET", QUEUE_99_API_PATH)),
+        "expected only resumed queue polling between decline and second confirmation: {between:?}"
+    );
+    assert_eq!(
+        request_pairs(&exit.recorded[second_confirm_boundary..]),
+        vec![
+            ("GET", QUEUE_99_API_PATH),
+            ("POST", QUEUE_99_CANCEL_PATH),
+            ("GET", QUEUE_99_API_PATH),
+        ]
+    );
 }
