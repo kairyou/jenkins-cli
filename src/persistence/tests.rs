@@ -42,6 +42,22 @@ fn create_file_if_absent_does_not_overwrite_existing_file_or_leave_temps() {
 }
 
 #[test]
+fn create_reports_directory_sync_failure_only_for_its_own_commit() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("history.toml");
+    let created =
+        create_file_if_absent_with_sync(&target, b"original", |_| Err(ErrorKind::Unsupported.into())).unwrap();
+    assert_eq!(created.outcome, CreateOutcome::Created);
+    assert_eq!(created.parent_sync_error.unwrap().kind(), ErrorKind::Unsupported);
+
+    let retry = create_file_if_absent_with_sync(&target, b"replacement", |_| panic!("nothing was created")).unwrap();
+    assert_eq!(retry.outcome, CreateOutcome::AlreadyExists);
+    assert!(retry.parent_sync_error.is_none());
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    assert!(list_temp_files(dir.path()).is_empty());
+}
+
+#[test]
 fn post_replace_parent_sync_failure_does_not_fail_or_roll_back_committed_write() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("state.toml");

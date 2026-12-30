@@ -1,20 +1,18 @@
+mod recovery;
+
 use crate::config::{ensure_data_dir, validate_config_toml};
 use crate::constants::ParamType;
 use crate::i18n::macros::t;
 use crate::jenkins::history::{History, HISTORY_FILE};
 use crate::jenkins::ParamInfo;
-use crate::persistence::{
-    atomic_write_file, create_file_if_absent, format_toml_parse_error, path_exists, read_regular_file_to_string,
-    CreateOutcome,
-};
+use crate::persistence::{format_toml_parse_error, path_exists, read_regular_file_to_string};
 use anyhow::{anyhow, bail, Context, Result};
 use dirs::home_dir;
 use indexmap::IndexMap;
+use recovery::{commit_cross_file_migration, commit_in_place_upgrade};
 use serde_json::json;
 use serde_json::Value as JsonValue;
-use std::fs;
 use std::path::{Path, PathBuf};
-
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table};
 
 pub const CURRENT_HISTORY_VERSION: u32 = 1; // latest version
@@ -124,59 +122,16 @@ pub fn migrate_config_yaml_to_toml(config_path: &PathBuf) -> Result<()> {
     if !path_exists(&yaml_path)? {
         return Ok(());
     }
-    let bak_path = yaml_path.with_extension("yaml.bak");
-    if path_exists(&bak_path)? {
-        bail!(
-            "Legacy config backup {} already exists; refusing to overwrite existing backup",
-            bak_path.display()
-        );
-    }
 
     let yml_content = read_regular_file_to_string(&yaml_path)?;
     let toml_content = render_legacy_config_yaml_to_toml(&yaml_path, &yml_content)?;
 
-    // Write backup without overwriting any existing `.yaml.bak`.
-    if create_file_if_absent(&bak_path, yml_content.as_bytes())? == CreateOutcome::AlreadyExists {
-        bail!(
-            "Legacy config backup {} already exists; refusing to overwrite existing backup",
-            bak_path.display()
-        );
-    }
-
-    // Create `.jenkins.toml` without overwriting any concurrently created file.
-    match create_file_if_absent(config_path, toml_content.as_bytes()) {
-        Ok(CreateOutcome::Created) => {
-            fs::remove_file(&yaml_path)?;
-            Ok(())
-        }
-        Ok(CreateOutcome::AlreadyExists) => {
-            let _ = fs::remove_file(&bak_path);
-            Ok(())
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&bak_path);
-            Err(err)
-        }
-    }
+    commit_cross_file_migration(&yaml_path, config_path, yml_content.as_bytes(), toml_content.as_bytes())
 }
 
-/// Migrate history from yaml to toml (v0)
-#[allow(clippy::ptr_arg)]
-pub fn migrate_history_yaml_to_toml(yaml_path: &PathBuf, toml_path: &PathBuf) -> Result<()> {
-    if !path_exists(yaml_path)? {
-        return Ok(());
-    }
-    if path_exists(toml_path)? {
-        bail!(
-            "Legacy history file {} conflicts with existing {}; refusing to overwrite",
-            yaml_path.display(),
-            toml_path.display()
-        );
-    }
-
-    let yaml_content = read_regular_file_to_string(yaml_path)?;
+fn build_v0_history_from_yaml(yaml_path: &Path, yaml_content: &str) -> Result<JsonValue> {
     // HistoryItem: job_url/name/display_name/user_params(key=value)/created_at/completed_at
-    let yaml_entries: Vec<JsonValue> = parse_legacy_yaml(yaml_path, &yaml_content)?;
+    let yaml_entries: Vec<JsonValue> = parse_legacy_yaml(yaml_path, yaml_content)?;
 
     let mut entries = Vec::with_capacity(yaml_entries.len());
     for entry in yaml_entries {
@@ -252,36 +207,62 @@ pub fn migrate_history_yaml_to_toml(yaml_path: &PathBuf, toml_path: &PathBuf) ->
         entries.push(JsonValue::Object(json_entry));
     }
 
-    let file_history = json!({
+    Ok(json!({
         "entries": entries,
         "version": 0
-    });
-    let content = toml::to_string(&file_history)?;
+    }))
+}
 
-    // Validate the generated v0 history can cleanly upgrade to a valid v1 `History` before writing.
-    let mut check_json = file_history;
-    let _ = plan_history_upgrade(yaml_path, &content, &mut check_json)?;
+fn canonical_empty_v1_history_toml() -> Result<String> {
+    let empty = History {
+        entries: vec![],
+        file_path: PathBuf::new(),
+        version: Some(CURRENT_HISTORY_VERSION),
+    };
+    toml::to_string(&empty).context("Failed to serialize empty v1 history")
+}
 
-    if create_file_if_absent(toml_path, content.as_bytes())? == CreateOutcome::AlreadyExists {
+/// Shared legacy YAML history conversion: writes validated v0 TOML for the public helper
+/// (`upgrade_to_v1 = false`) or directly computes and writes v1 TOML in memory for the CLI
+/// (`upgrade_to_v1 = true`).
+fn migrate_history_yaml_impl(yaml_path: &Path, toml_path: &Path, upgrade_to_v1: bool) -> Result<()> {
+    if !path_exists(yaml_path)? {
+        return Ok(());
+    }
+    if path_exists(toml_path)? {
         bail!(
             "Legacy history file {} conflicts with existing {}; refusing to overwrite",
             yaml_path.display(),
             toml_path.display()
         );
     }
-    fs::remove_file(yaml_path)?;
-    Ok(())
+
+    let yaml_content = read_regular_file_to_string(yaml_path)?;
+    let mut file_history = build_v0_history_from_yaml(yaml_path, &yaml_content)?;
+    let v0_content = toml::to_string(&file_history)?;
+
+    let v1_content = plan_history_upgrade(yaml_path, &v0_content, &mut file_history)?
+        .ok_or_else(|| anyhow!("Expected v0 history upgrade for {}", yaml_path.display()))?;
+    let target_content = if upgrade_to_v1 { v1_content } else { v0_content };
+
+    commit_cross_file_migration(yaml_path, toml_path, yaml_content.as_bytes(), target_content.as_bytes())
 }
 
-/// Migrate old location of history file
+/// Migrate history from yaml to toml (v0)
+#[allow(clippy::ptr_arg)]
+pub fn migrate_history_yaml_to_toml(yaml_path: &PathBuf, toml_path: &PathBuf) -> Result<()> {
+    migrate_history_yaml_impl(yaml_path, toml_path, false)
+}
+
+/// Migrate old location of history file (preserves original file contents).
 #[allow(clippy::ptr_arg)]
 pub fn migrate_history_location(history_path: &PathBuf) -> Result<()> {
     let home_dir = home_dir().ok_or_else(|| anyhow!(t!("get-home-dir-failed")))?;
     let old_path = home_dir.join(".jenkins_history.toml");
-    migrate_history_location_from(&old_path, history_path)
+    migrate_history_location_from(&old_path, history_path, false)
 }
 
-pub(crate) fn migrate_history_location_from(old_path: &Path, history_path: &Path) -> Result<()> {
+pub(crate) fn migrate_history_location_from(old_path: &Path, history_path: &Path, upgrade_to_v1: bool) -> Result<()> {
     if !path_exists(old_path)? {
         return Ok(());
     }
@@ -295,21 +276,22 @@ pub(crate) fn migrate_history_location_from(old_path: &Path, history_path: &Path
 
     let content = read_regular_file_to_string(old_path)
         .with_context(|| format!("Failed to read legacy history {}", old_path.display()))?;
-    if !content.trim().is_empty() {
+
+    let upgraded = if content.trim().is_empty() {
+        upgrade_to_v1.then(canonical_empty_v1_history_toml).transpose()?
+    } else {
         let mut json_value: JsonValue =
             toml::from_str(&content).map_err(|err| anyhow!(format_toml_parse_error(old_path, &content, &err)))?;
-        let _ = plan_history_upgrade(old_path, &content, &mut json_value)?;
-    }
+        let planned = plan_history_upgrade(old_path, &content, &mut json_value)?;
+        if upgrade_to_v1 {
+            planned
+        } else {
+            None
+        }
+    };
+    let target_bytes = upgraded.as_deref().map(str::as_bytes).unwrap_or(content.as_bytes());
 
-    if create_file_if_absent(history_path, content.as_bytes())? == CreateOutcome::AlreadyExists {
-        bail!(
-            "Legacy history file {} conflicts with existing {}; refusing to overwrite",
-            old_path.display(),
-            history_path.display()
-        );
-    }
-    fs::remove_file(old_path)?;
-    Ok(())
+    commit_cross_file_migration(old_path, history_path, content.as_bytes(), target_bytes)
 }
 
 /// Migrate history to the latest version
@@ -321,18 +303,21 @@ pub fn migrate_history() -> Result<()> {
     let old_toml_path = home_dir.join(".jenkins_history.toml");
 
     if !path_exists(&history_path)? {
-        if path_exists(&yaml_path)? && path_exists(&old_toml_path)? {
+        let has_yaml = path_exists(&yaml_path)?;
+        let has_old_toml = path_exists(&old_toml_path)?;
+        if has_yaml && has_old_toml {
             bail!(
                 "Multiple legacy history files exist ({} and {}); refusing to overwrite",
                 yaml_path.display(),
                 old_toml_path.display()
             );
         }
-        migrate_history_yaml_to_toml(&yaml_path, &history_path)?;
-        migrate_history_location_from(&old_toml_path, &history_path)?;
-    }
-
-    if !path_exists(&history_path)? {
+        if has_yaml {
+            return migrate_history_yaml_impl(&yaml_path, &history_path, true);
+        }
+        if has_old_toml {
+            return migrate_history_location_from(&old_toml_path, &history_path, true);
+        }
         return Ok(());
     }
 
@@ -354,7 +339,7 @@ pub fn migrate_history() -> Result<()> {
     let mut json_value: JsonValue =
         toml::from_str(&content).map_err(|err| anyhow!(format_toml_parse_error(&history_path, &content, &err)))?;
     if let Some(migrated_toml) = plan_history_upgrade(&history_path, &content, &mut json_value)? {
-        atomic_write_file(&history_path, migrated_toml.as_bytes()).context("Failed to write migrated history")?;
+        commit_in_place_upgrade(&history_path, content.as_bytes(), migrated_toml.as_bytes())?;
     }
 
     Ok(())
