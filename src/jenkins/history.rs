@@ -9,6 +9,7 @@ use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
 use crate::migrations::{migrate_history, CURRENT_HISTORY_VERSION};
+use crate::persistence::lock::FileLock;
 use crate::persistence::{
     atomic_write_file, create_file_if_absent, format_toml_parse_error, read_regular_file_to_string, CreateOutcome,
 };
@@ -123,6 +124,7 @@ impl History {
     }
 
     pub fn save_history(&self) -> Result<()> {
+        let _lock = FileLock::acquire(&self.file_path)?;
         let content = toml::to_string(self).context("Failed to serialize history")?;
         atomic_write_file(&self.file_path, content.as_bytes())
     }
