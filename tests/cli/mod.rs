@@ -1,4 +1,6 @@
 #[cfg(unix)]
+mod history_and_presets_protection;
+#[cfg(unix)]
 mod service_match_and_cookie;
 mod shared;
 

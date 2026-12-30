@@ -419,7 +419,10 @@ async fn menu(
     let config = CONFIG.lock().await;
     // println!("runtime_config:\n{:?}\n{:?}", config.global, config.jenkins);
 
-    let global_config = config.global.clone();
+    let client_config = config.global.as_ref().map(|g| ClientConfig {
+        timeout: g.timeout,
+        follow_downstream: g.follow_downstream.unwrap_or(false),
+    });
     let jenkins_config = config
         .jenkins
         .as_ref()
@@ -455,12 +458,6 @@ async fn menu(
     // let mut client = JenkinsClient::new(&config.url, &auth);
     let (event_sender, mut event_receiver) = mpsc::channel::<Event>(100);
 
-    // Create client configuration
-    let client_config = global_config.as_ref().map(|g| ClientConfig {
-        timeout: g.timeout,
-        follow_downstream: g.follow_downstream.unwrap_or(false),
-    });
-
     let mut client = JenkinsClient::new(
         &base_url,
         auth.as_deref(),
@@ -475,9 +472,13 @@ async fn menu(
     client.set_cookie_persist_target(cookie_persist_target);
     let client = std::sync::Arc::new(tokio::sync::RwLock::new(client));
     // println!("config.url: {}", config.url); // client.read().await.base_url
-    let mut history = History::new().unwrap();
-    let mut presets = PresetStore::new().unwrap();
     let enable_history = jenkins_config.enable_history.unwrap_or(true);
+    let mut history = if enable_history {
+        Some(History::new().unwrap())
+    } else {
+        None
+    };
+    let mut presets = PresetStore::new().unwrap();
 
     CTRL_C
         .set_ctx(std::sync::Arc::clone(&client), event_sender.clone())
@@ -487,7 +488,7 @@ async fn menu(
     let (job, job_url, user_params, preset_identity, used_preset_name) = 'project: loop {
         // Step 1: Select project
         steps.enter_project();
-        let job = match get_project(&client, &jenkins_config, &mut history, &mut presets).await {
+        let job = match get_project(&client, &jenkins_config, history.as_mut(), &mut presets).await {
             Some(j) => j,
             None => {
                 // Ctrl+C pressed
@@ -502,15 +503,17 @@ async fn menu(
 
         notify_if_update_available(); // before prompt params
 
-        // Get build history
-        let history_item = history.get_history(
-            &HistoryEntry {
-                name: job.name.clone(),
-                job_url: job_url.clone(),
-                ..Default::default()
-            },
-            &jenkins_config.url,
-        );
+        // Get build history when enabled
+        let history_item = history.as_ref().and_then(|history| {
+            history.get_history(
+                &HistoryEntry {
+                    name: job.name.clone(),
+                    job_url: job_url.clone(),
+                    ..Default::default()
+                },
+                &jenkins_config.url,
+            )
+        });
         let preset_identity = JobPresetIdentity {
             service_url: base_url.clone(),
             job_url: job_url.clone(),
@@ -595,7 +598,7 @@ async fn menu(
 
     notify_if_update_available(); // before trigger build
 
-    if enable_history {
+    if let Some(history) = history.as_mut() {
         let mut history_param = HistoryEntry {
             job_url: job_url.clone(),
             name: job.name.clone(),
@@ -653,7 +656,7 @@ async fn menu(
         Ok(_) => {
             CTRL_C.finish_polling();
             // stop loop
-            if enable_history {
+            if let Some(history) = history.as_mut() {
                 if let Err(e) = history.update_field(
                     &HistoryEntry {
                         name: job.name.clone(),
@@ -699,7 +702,7 @@ async fn menu(
 async fn get_project(
     client: &std::sync::Arc<tokio::sync::RwLock<JenkinsClient>>,
     jenkins_config: &JenkinsConfig,
-    history: &mut History,
+    mut history: Option<&mut History>,
     presets: &mut PresetStore,
 ) -> Option<jenkins::JenkinsJob> {
     if jenkins_config.url.contains("/job/") {
@@ -725,17 +728,19 @@ async fn get_project(
 
         // Clean up obsolete history entries
         let project_names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
-        match history.cleanup_obsolete_projects(&project_names, &jenkins_config.url) {
-            Ok(removed) => {
-                if !removed.is_empty() {
-                    println!(
-                        "{}",
-                        t!("history-cleanup", "count" => removed.len().to_string(), "names" => removed.join(", "))
-                    );
+        if let Some(history) = history.as_deref_mut() {
+            match history.cleanup_obsolete_projects(&project_names, &jenkins_config.url) {
+                Ok(removed) => {
+                    if !removed.is_empty() {
+                        println!(
+                            "{}",
+                            t!("history-cleanup", "count" => removed.len().to_string(), "names" => removed.join(", "))
+                        );
+                    }
                 }
-            }
-            Err(e) => {
-                eprintln!("{}", t!("history-cleanup-error", "error" => e.to_string()));
+                Err(e) => {
+                    eprintln!("{}", t!("history-cleanup-error", "error" => e.to_string()));
+                }
             }
         }
 
@@ -753,19 +758,22 @@ async fn get_project(
             }
         }
 
-        // Get recent histories and reorder projects based on them
-        let recent_histories = history.get_recent_histories(&jenkins_config.url, Some(5));
+        if let Some(history) = history {
+            // Get recent histories and reorder projects based on them
+            let recent_histories = history.get_recent_histories(&jenkins_config.url, Some(5));
 
-        // Promote recent projects to the front
-        for history_entry in recent_histories.iter().rev() {
-            if let Some(position) = projects.iter().position(|p| p.name == history_entry.name) {
-                if position > 0 {
-                    // Remove the project and insert it at the front
-                    let project = projects.remove(position);
-                    projects.insert(0, project);
+            // Promote recent projects to the front
+            for history_entry in recent_histories.iter().rev() {
+                if let Some(position) = projects.iter().position(|p| p.name == history_entry.name) {
+                    if position > 0 {
+                        // Remove the project and insert it at the front
+                        let project = projects.remove(position);
+                        projects.insert(0, project);
+                    }
                 }
             }
         }
+
         // println!("latest build: {}, {:?}", latest_index, latest_history);
 
         // Select project

@@ -88,7 +88,7 @@ jenkins -U http://jenkins.example.com:8081/job/My-Job/ --preset your-preset-name
 - `-c, --cookie <COOKIE>`: Jenkins 认证 Cookie（如 jwt_token=...）
 - `--preset <PRESET>`: 对指定 Jenkins Job URL 使用已保存的参数预设
 
-参数预设可在 CLI 中保存，用于常用构建参数组合。`history` 仍会自动记录每个 Job 最近一次实际构建参数。
+参数预设可在 CLI 中保存，用于常用构建参数组合。开启 `enable_history`（默认开启）时，`history` 会自动记录每个 Job 最近一次实际构建参数。
 
 运行时数据保存在：
 
@@ -131,7 +131,7 @@ token = "your-api-token"
 
 - `config`: 全局配置部分
   - `locale`: 设置语言 (可选), 默认自动检测，例如 "zh-CN", "en-US"
-  - `enable_history`: 记录上次的构建参数 (可选), 默认 true, 设置为 false 以禁用
+  - `enable_history`: 记录上次的构建参数 (可选)，默认 `true`，设为 `false` 禁用。对交互菜单和 `-U`/`--url` 均生效（可由具体服务覆盖）；禁用时不会创建、迁移、读取或更新 `history.toml`，显式保存的参数预设（`presets.toml`）仍可正常使用并记录使用时间
   - `check_update`: 自动检查更新 (可选), 默认 true, 设置为 false 以禁用
   - `timeout`: HTTP 请求超时时间(秒) (可选), 默认 30
   - `follow_downstream`: 跟踪当前构建触发的下游构建 (可选), 默认 false
@@ -142,7 +142,7 @@ token = "your-api-token"
   - `token`: 你的 Jenkins API token
   - `includes`: 包含项目的字符串或正则表达式列表 (可选)
   - `excludes`: 排除项目的字符串或正则表达式列表 (可选)
-  - `enable_history`: 记录上次的构建参数 (可选), 设置后覆盖全局设置
+  - `enable_history`: 记录上次的构建参数 (可选)，设置后覆盖全局设置（优先级：服务设置 > `[config]` 全局 > 默认 `true`）
   - `cookie`: 可选，Jenkins 认证 Cookie（如 jwt_token=...）。设置后会发送 Cookie 头。
   - `cookie_refresh`: 可选，Cookie 自动更新配置（用于更新 `cookie` 值）
     - `url`: 刷新接口地址

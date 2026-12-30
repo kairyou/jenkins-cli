@@ -3,6 +3,8 @@
 #[path = "cli/pty/cancellation.rs"]
 mod cancellation;
 mod common;
+#[path = "cli/pty/history_and_presets.rs"]
+mod history_and_presets;
 #[path = "cli/pty.rs"]
 mod pty;
 #[path = "cli/shared.rs"]

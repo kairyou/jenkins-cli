@@ -119,6 +119,13 @@ fn find_matching_service<'a>(services: &'a [JenkinsConfig], input_url: &str) -> 
     best.map(|(_, index, service)| (index, service))
 }
 
+fn resolve_enable_history(service: &JenkinsConfig, global: Option<&GlobalConfig>) -> bool {
+    service
+        .enable_history
+        .or_else(|| global.and_then(|g| g.enable_history))
+        .unwrap_or(true)
+}
+
 pub static CONFIG: Lazy<Mutex<Config>> = Lazy::new(|| {
     Mutex::new(Config {
         global: Some(GlobalConfig::default()),
@@ -201,7 +208,7 @@ pub(crate) async fn initialize_config_with_target(
 
         match url_arg {
             Some(url) => {
-                let (resolved_config, persist_target) = if config.services.is_empty() {
+                let (mut resolved_config, persist_target) = if config.services.is_empty() {
                     (cli_config.clone(), None)
                 } else {
                     match find_matching_service(&config.services, url) {
@@ -232,6 +239,7 @@ pub(crate) async fn initialize_config_with_target(
                         None => (cli_config, None),
                     }
                 };
+                resolved_config.enable_history = Some(resolve_enable_history(&resolved_config, Some(&global_config)));
                 config.jenkins = Some(resolved_config);
                 (false, persist_target)
             }
@@ -264,7 +272,6 @@ pub async fn select_jenkins_service() -> Result<()> {
 
 pub(crate) async fn select_jenkins_service_with_target() -> Result<Option<CookiePersistTarget>> {
     let mut config = CONFIG.lock().await;
-    let global_enable_history = config.global.as_ref().unwrap().enable_history.unwrap_or(true);
     let services = config.services.clone();
 
     let (selected_index, selected_config) = if services.len() > 1 {
@@ -295,7 +302,7 @@ pub(crate) async fn select_jenkins_service_with_target() -> Result<Option<Cookie
 
     let persist_target = CookiePersistTarget::from_config_entry(selected_index, &selected_config);
 
-    let enable_history = selected_config.enable_history.unwrap_or(global_enable_history);
+    let enable_history = resolve_enable_history(&selected_config, config.global.as_ref());
     config.jenkins = Some(JenkinsConfig {
         enable_history: Some(enable_history),
         ..selected_config
