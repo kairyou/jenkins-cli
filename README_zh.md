@@ -101,6 +101,8 @@ jenkins -U http://jenkins.example.com:8081/job/My-Job/ --preset your-preset-name
 
 如果已有备份与源文件内容不同，迁移会停止。请先核对两份文件，将备份移到安全位置后再重试。若迁移后提示保留了旧源文件，请核对新旧文件后再决定是否清理。CLI 优先使用当前位置的 TOML 文件，单独还原旧源文件不会替换现有数据。
 
+多个终端并发构建时，`history.toml` 的写入通过 `~/.jenkins-cli/.history.toml.lock` 私有锁文件协调（保留在数据目录内，关闭 `enable_history` 时不会创建），并为每次构建记录独立 `run_id`，避免交错构建互相覆盖参数或误写 `completed_at`。
+
 ## 配置
 
 在`$HOME`目录下创建一个名为`.jenkins.toml`的文件，内容如下：
