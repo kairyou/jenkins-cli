@@ -201,7 +201,7 @@ cookie_updates = { jwt_token = "body.json:data.token" }
 - `includes: [ "frontend", "backend", "^api-" ]` # 包含含有 [frontend, backend, api-] 的项目
 - `excludes: [ "test", "dev", ".*-deprecated$" ]` # 排除含有 [test, dev, *-deprecated] 的项目
 
-注意：正则表达式模式默认区分大小写，除非另有指定（例如，使用 `(?i)` 进行不区分大小写的匹配）。
+注意：正则表达式模式默认区分大小写，除非另有指定（例如，使用 `(?i)` 进行不区分大小写的匹配）。过滤仅影响展示的项目列表，不会自动删除已保存的历史记录或参数预设。
 
 ### 用户名和 API 令牌
 

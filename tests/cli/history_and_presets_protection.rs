@@ -140,6 +140,108 @@ async fn run_preset_cli(
 }
 
 #[tokio::test]
+async fn cli_empty_and_filtered_project_list_exits_cleanly_without_deleting_history_or_presets() {
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let single_job = serde_json::json!({
+        "jobs": [{
+            "name": "hidden-app",
+            "displayName": "Hidden App",
+            "url": format!("{root}/job/hidden-app/"),
+            "_class": "hudson.model.FreeStyleProject"
+        }]
+    })
+    .to_string();
+
+    for (case_name, filter_toml, jobs_json) in [
+        ("empty_from_server", "", serde_json::json!({ "jobs": [] }).to_string()),
+        (
+            "all_hidden_by_excludes",
+            "excludes = [\"hidden\"]\n",
+            single_job.clone(),
+        ),
+        ("all_hidden_by_includes", "includes = [\"^other-only$\"]\n", single_job),
+    ] {
+        let home = IsolatedHome::new();
+        home.write_config(&format!(
+            r#"[config]
+locale = "en-US"
+check_update = false
+
+[[jenkins]]
+name = "primary"
+url = "{root}"
+user = "ci-user"
+token = "ci-token"
+{filter_toml}"#
+        ));
+        let original_history = format!(
+            r#"version = 1
+
+[[entries]]
+job_url = "{root}/job/hidden-app"
+name = "hidden-app"
+created_at = 1000
+completed_at = 2000
+"#
+        );
+        let original_presets = format!(
+            r#"version = 2
+
+[[jobs]]
+service_url = "{root}"
+job_url = "{root}/job/hidden-app"
+job_name = "hidden-app"
+
+[[jobs.presets]]
+name = "release"
+
+[jobs.presets.params]
+ENV = "prod"
+"#
+        );
+        home.write_presets(&original_presets);
+        fs::write(home.data_dir().join("history.toml"), &original_history).expect("write history.toml");
+
+        let (output, recorded) = home
+            .spawn_cli(&["-U", &root], &[])
+            .run_with_mock(&mut server, SHORT_TIMEOUT, |req| {
+                if req.method == "GET" && req.path.starts_with("/api/json?tree=") {
+                    MockResponse::ok(jobs_json.clone())
+                } else {
+                    MockResponse::status(
+                        "500 Internal Server Error",
+                        format!("unexpected request: {}", req.request_line),
+                    )
+                }
+            })
+            .await;
+
+        assert_eq!(
+            output.status_code,
+            Some(0),
+            "[{case_name}] stderr:\n{}",
+            output.stderr_plain()
+        );
+        assert!(
+            output.stdout_plain().contains("No available projects found"),
+            "[{case_name}] stdout:\n{}",
+            output.stdout_plain()
+        );
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded.iter().all(|req| req.method == "GET"));
+        assert_eq!(
+            fs::read_to_string(home.data_dir().join("history.toml")).unwrap(),
+            original_history
+        );
+        assert_eq!(
+            fs::read_to_string(home.data_dir().join("presets.toml")).unwrap(),
+            original_presets
+        );
+    }
+}
+
+#[tokio::test]
 async fn cli_enable_history_global_false_matched_service_completes_build_without_history_or_migration() {
     let mut server = MockJenkinsServer::start().await;
     let root = server.url().to_string();

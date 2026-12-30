@@ -202,7 +202,7 @@ You can use `includes` or `excludes` to filter projects:
 - `includes: ["frontend", "backend", "^api-"]` # Include projects containing [frontend, backend, api-]
 - `excludes: ["test", "dev", ".*-deprecated$"]` # Exclude projects containing [test, dev, *-deprecated]
 
-Note: Regex patterns are case-sensitive unless specified otherwise (e.g., `(?i)` for case-insensitive matching).
+Note: Regex patterns are case-sensitive unless specified otherwise (e.g., `(?i)` for case-insensitive matching). Filtering only affects the displayed project list and does not delete saved build history or parameter presets.
 
 ### Username and API Token
 
