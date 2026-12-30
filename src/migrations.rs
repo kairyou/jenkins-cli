@@ -12,7 +12,6 @@ use dirs::home_dir;
 use indexmap::IndexMap;
 use serde_json::json;
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -120,68 +119,154 @@ pub fn migrate_config_yaml_to_toml(config_path: &PathBuf) -> Result<()> {
 }
 
 /// Migrate history from yaml to toml (v0)
+#[allow(clippy::ptr_arg)]
 pub fn migrate_history_yaml_to_toml(yaml_path: &PathBuf, toml_path: &PathBuf) -> Result<()> {
-    if yaml_path.exists() {
-        let yaml_content = fs::read_to_string(yaml_path)?;
-        // HistoryItem: job_url/name/display_name/user_params(key=value)/created_at/completed_at
-        let yaml_entries: Vec<JsonValue> = parse_legacy_yaml(yaml_path, &yaml_content)?;
-
-        let entries: Vec<JsonValue> = yaml_entries
-            .into_iter()
-            .map(|entry| {
-                let mut json_entry = serde_json::Map::new();
-
-                if let Some(job_url) = entry["job_url"].as_str() {
-                    json_entry.insert("job_url".to_string(), JsonValue::String(job_url.to_string()));
-                }
-                if let Some(name) = entry["name"].as_str() {
-                    json_entry.insert("name".to_string(), JsonValue::String(name.to_string()));
-                }
-                if let Some(display_name) = entry["display_name"].as_str() {
-                    json_entry.insert("display_name".to_string(), JsonValue::String(display_name.to_string()));
-                }
-                if let Some(created_at) = entry["created_at"].as_i64() {
-                    json_entry.insert("created_at".to_string(), JsonValue::Number(created_at.into()));
-                }
-                if let Some(completed_at) = entry["completed_at"].as_i64() {
-                    json_entry.insert("completed_at".to_string(), JsonValue::Number(completed_at.into()));
-                }
-                // println!("entry: {:?}", entry);
-                if let Some(user_params) = entry["user_params"].as_object() {
-                    let params: HashMap<String, String> = user_params
-                        .iter()
-                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                        .collect();
-                    json_entry.insert(
-                        "params".to_string(),
-                        JsonValue::Object(params.into_iter().map(|(k, v)| (k, JsonValue::String(v))).collect()),
-                    );
-                }
-                JsonValue::Object(json_entry)
-            })
-            .collect();
-
-        let file_history = json!({
-            "entries": entries,
-            "version": 0
-        });
-        let content = toml::to_string(&file_history)?;
-        fs::write(toml_path, content)?;
-        fs::remove_file(yaml_path)?;
+    if !path_exists(yaml_path)? {
+        return Ok(());
     }
+    if path_exists(toml_path)? {
+        bail!(
+            "Legacy history file {} conflicts with existing {}; refusing to overwrite",
+            yaml_path.display(),
+            toml_path.display()
+        );
+    }
+
+    let yaml_content = read_regular_file_to_string(yaml_path)?;
+    // HistoryItem: job_url/name/display_name/user_params(key=value)/created_at/completed_at
+    let yaml_entries: Vec<JsonValue> = parse_legacy_yaml(yaml_path, &yaml_content)?;
+
+    let mut entries = Vec::with_capacity(yaml_entries.len());
+    for entry in yaml_entries {
+        let Some(entry_obj) = entry.as_object() else {
+            bail!(
+                "Invalid legacy history entry in {}: expected mapping",
+                yaml_path.display()
+            );
+        };
+        let mut json_entry = serde_json::Map::new();
+
+        if let Some(val) = entry_obj.get("job_url").filter(|v| !v.is_null()) {
+            let s = val
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid job_url in legacy history {}", yaml_path.display()))?;
+            json_entry.insert("job_url".to_string(), JsonValue::String(s.to_string()));
+        }
+        if let Some(val) = entry_obj.get("name").filter(|v| !v.is_null()) {
+            let s = val
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid name in legacy history {}", yaml_path.display()))?;
+            json_entry.insert("name".to_string(), JsonValue::String(s.to_string()));
+        }
+        if let Some(val) = entry_obj.get("display_name").filter(|v| !v.is_null()) {
+            let s = val
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid display_name in legacy history {}", yaml_path.display()))?;
+            json_entry.insert("display_name".to_string(), JsonValue::String(s.to_string()));
+        }
+        if let Some(val) = entry_obj.get("created_at").filter(|v| !v.is_null()) {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| anyhow!("Invalid created_at in legacy history {}", yaml_path.display()))?;
+            json_entry.insert("created_at".to_string(), JsonValue::Number(n.into()));
+        }
+        if let Some(val) = entry_obj.get("completed_at").filter(|v| !v.is_null()) {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| anyhow!("Invalid completed_at in legacy history {}", yaml_path.display()))?;
+            json_entry.insert("completed_at".to_string(), JsonValue::Number(n.into()));
+        }
+        let raw_params = match (
+            entry_obj.get("user_params").filter(|v| !v.is_null()),
+            entry_obj.get("params").filter(|v| !v.is_null()),
+        ) {
+            (Some(_), Some(_)) => bail!(
+                "Conflicting params and user_params in legacy history {}",
+                yaml_path.display()
+            ),
+            (Some(val), None) => Some(("user_params", val)),
+            (None, Some(val)) => Some(("params", val)),
+            (None, None) => None,
+        };
+        if let Some((field_name, val)) = raw_params {
+            let param_map = val.as_object().ok_or_else(|| {
+                anyhow!(
+                    "Invalid {field_name} in legacy history {}: expected mapping",
+                    yaml_path.display()
+                )
+            })?;
+            let mut params = serde_json::Map::with_capacity(param_map.len());
+            for (k, v) in param_map {
+                let Some(s) = v.as_str() else {
+                    bail!(
+                        "Unsupported non-string parameter value in legacy history {}",
+                        yaml_path.display()
+                    );
+                };
+                params.insert(k.clone(), JsonValue::String(s.to_string()));
+            }
+            json_entry.insert("params".to_string(), JsonValue::Object(params));
+        }
+        entries.push(JsonValue::Object(json_entry));
+    }
+
+    let file_history = json!({
+        "entries": entries,
+        "version": 0
+    });
+    let content = toml::to_string(&file_history)?;
+
+    // Validate the generated v0 history can cleanly upgrade to a valid v1 `History` before writing.
+    let mut check_json = file_history;
+    let _ = plan_history_upgrade(yaml_path, &content, &mut check_json)?;
+
+    if create_file_if_absent(toml_path, content.as_bytes())? == CreateOutcome::AlreadyExists {
+        bail!(
+            "Legacy history file {} conflicts with existing {}; refusing to overwrite",
+            yaml_path.display(),
+            toml_path.display()
+        );
+    }
+    fs::remove_file(yaml_path)?;
     Ok(())
 }
 
 /// Migrate old location of history file
+#[allow(clippy::ptr_arg)]
 pub fn migrate_history_location(history_path: &PathBuf) -> Result<()> {
-    let old_history_paths = vec![home_dir().unwrap().join(".jenkins_history.toml")];
-    for path in old_history_paths {
-        // #[cfg(debug_assertions)]
-        // println!("migrate_history_location: {:?}", path);
-        if path.exists() {
-            fs::rename(path, history_path)?;
-        }
+    let home_dir = home_dir().ok_or_else(|| anyhow!(t!("get-home-dir-failed")))?;
+    let old_path = home_dir.join(".jenkins_history.toml");
+    migrate_history_location_from(&old_path, history_path)
+}
+
+pub(crate) fn migrate_history_location_from(old_path: &Path, history_path: &Path) -> Result<()> {
+    if !path_exists(old_path)? {
+        return Ok(());
     }
+    if path_exists(history_path)? {
+        bail!(
+            "Legacy history file {} conflicts with existing {}; refusing to overwrite",
+            old_path.display(),
+            history_path.display()
+        );
+    }
+
+    let content = read_regular_file_to_string(old_path)
+        .with_context(|| format!("Failed to read legacy history {}", old_path.display()))?;
+    if !content.trim().is_empty() {
+        let mut json_value: JsonValue =
+            toml::from_str(&content).map_err(|err| anyhow!(format_toml_parse_error(old_path, &content, &err)))?;
+        let _ = plan_history_upgrade(old_path, &content, &mut json_value)?;
+    }
+
+    if create_file_if_absent(history_path, content.as_bytes())? == CreateOutcome::AlreadyExists {
+        bail!(
+            "Legacy history file {} conflicts with existing {}; refusing to overwrite",
+            old_path.display(),
+            history_path.display()
+        );
+    }
+    fs::remove_file(old_path)?;
     Ok(())
 }
 
@@ -202,7 +287,7 @@ pub fn migrate_history() -> Result<()> {
             );
         }
         migrate_history_yaml_to_toml(&yaml_path, &history_path)?;
-        migrate_history_location(&history_path)?;
+        migrate_history_location_from(&old_toml_path, &history_path)?;
     }
 
     if !path_exists(&history_path)? {
