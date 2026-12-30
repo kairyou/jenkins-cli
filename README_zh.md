@@ -105,6 +105,8 @@ jenkins -U http://jenkins.example.com:8081/job/My-Job/ --preset your-preset-name
 
 当需要把更新后的 Cookie 写回 `~/.jenkins.toml` 时，CLI 会通过配置文件旁的私有 `.jenkins.toml.lock` 协调写入（仅在触发 Cookie 回写时创建，普通读取不会创建）。不同服务或不同 Cookie 键的并发更新会合并保留，同一键按写入顺序生效。
 
+排查问题时可设置 `JENKINS_DEBUG=1` 或 `JENKINS_DEBUG=true`（设为 `0`、`false`、空字符串或未设置时关闭）。普通 HTTP 报错和调试日志均只输出脱敏元数据（如 HTTP 状态码、错误分类与计数/类型），不会打印凭据、Cookie 值、URL、自定义请求头/参数/Cookie 名称、Token 长度或响应正文。
+
 ## 配置
 
 在`$HOME`目录下创建一个名为`.jenkins.toml`的文件，内容如下：

@@ -74,7 +74,9 @@ cargo run --
 cargo run -- -U http://test.example.com:8081 -u <username> -t <token>
 cargo run -- -U http://test.example.com:8081/job/CLI-Test-Job/ -u <username> -t <token>
 # FORCE_UPDATE_CHECK=1 cargo run --  # also accepts "true"
-# Debug logs (cookie refresh / persistence)
+# Debug logs (safe metadata only: HTTP status, error category, counts/types;
+# never logs credentials, cookies, URLs, header/param/cookie names, values, or response bodies).
+# Enabled by "1" or "true" (case-insensitive); disabled when unset, empty, "0", or "false".
 # JENKINS_DEBUG=1 cargo run --
 ```
 

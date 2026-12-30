@@ -106,6 +106,8 @@ Concurrent CLI runs coordinate writes to `history.toml` and `presets.toml` via p
 
 When persisting updated cookies back to `~/.jenkins.toml`, the CLI coordinates writes via a private `.jenkins.toml.lock` file beside the config (only created when cookie write-back runs, not on normal reads). Concurrent updates across different services or cookie keys are merged, while updates to the same key follow write order.
 
+For troubleshooting, set `JENKINS_DEBUG=1` or `JENKINS_DEBUG=true` (`0`, `false`, empty, or unset disables it). Both normal HTTP error messages and debug logs emit only redacted metadata (such as HTTP status, error category, and counts/types) and do not print credentials, cookie values, URLs, custom header/parameter/cookie names, token lengths, or HTTP response bodies.
+
 ## Configuration
 
 Create a file named `.jenkins.toml` in your home directory with the following content:
