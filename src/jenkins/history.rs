@@ -2,15 +2,16 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
-use crate::config::DATA_DIR;
+use crate::config::ensure_data_dir;
 use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
 use crate::migrations::{migrate_history, CURRENT_HISTORY_VERSION};
+use crate::persistence::{
+    atomic_write_file, create_file_if_absent, format_toml_parse_error, read_regular_file_to_string, CreateOutcome,
+};
 use crate::prompt;
 use crate::utils::{
     self, current_timestamp, is_job_path_segments, normalized_path_segments, parse_http_url, raw_urls_match_exact,
@@ -75,16 +76,14 @@ impl History {
     }
 
     pub fn new() -> Result<Self> {
-        let file_path = DATA_DIR.join(HISTORY_FILE);
+        let data_dir = ensure_data_dir()?;
+        let file_path = data_dir.join(HISTORY_FILE);
 
-        if let Err(_e) = migrate_history() {
-            // eprintln!("Warning: Failed to migrate history: {}.", _e);
-        }
+        migrate_history()?;
 
-        // auto create history file
-        if !file_path.exists() {
+        // Auto create history file only if absent (never overwrite existing file).
+        if create_file_if_absent(&file_path, b"")? == CreateOutcome::Created {
             println!("Creating history file: {:?}", file_path);
-            fs::File::create(&file_path).context("Failed to create history file")?;
         }
         let mut history = Self {
             entries: vec![],
@@ -93,66 +92,58 @@ impl History {
         };
 
         history.load_history()?;
-        // println!("history: {:?}", history);
 
         Ok(history)
     }
 
     pub fn load_history(&mut self) -> Result<()> {
-        let file = File::open(&self.file_path).context("Failed to open history file")?;
-        let metadata = file.metadata().context("Failed to get file metadata")?;
-        // println!("metadata: {:?}", metadata);
-
-        // If the file is empty
-        if metadata.len() == 0 {
-            // println!("history file is empty");
-            self.entries = vec![]; // *self = Self::default();
+        let content = read_regular_file_to_string(&self.file_path)
+            .with_context(|| format!("Failed to read history file {}", self.file_path.display()))?;
+        if content.trim().is_empty() {
+            self.entries = vec![];
+            self.version = Some(CURRENT_HISTORY_VERSION);
             return Ok(());
         }
 
-        let mut content = String::new();
-        let mut reader = BufReader::new(file);
-        reader
-            .read_to_string(&mut content)
-            .context("Failed to read file content")?;
-        // println!("load_history: {}", content);
-        match toml::from_str::<History>(content.trim()) {
-            Ok(file_history) => {
-                self.entries = file_history.entries;
-                self.version = file_history.version;
-                Ok(())
-            }
-            Err(_e) => {
-                self.entries = vec![];
-                Ok(())
+        let file_history: History = toml::from_str(&content)
+            .map_err(|err| anyhow::anyhow!(format_toml_parse_error(&self.file_path, &content, &err)))?;
+        if let Some(version) = file_history.version {
+            if version > CURRENT_HISTORY_VERSION {
+                anyhow::bail!(
+                    "Unsupported history file version {} in {} (max supported: {})",
+                    version,
+                    self.file_path.display(),
+                    CURRENT_HISTORY_VERSION
+                );
             }
         }
-    }
-
-    pub fn save_history(&self) -> Result<()> {
-        // println!("save_history: {:?}, {:?}", self.entries, self.file_path);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.file_path)
-            .context("Failed to open history file for writing")?;
-        let mut writer = BufWriter::new(file);
-        let content = toml::to_string(self).context("Failed to serialize history")?;
-        writer
-            .write_all(content.as_bytes())
-            .context("Failed to write history to file")?;
+        self.entries = file_history.entries;
+        self.version = file_history.version.or(Some(CURRENT_HISTORY_VERSION));
         Ok(())
     }
 
+    pub fn save_history(&self) -> Result<()> {
+        let content = toml::to_string(self).context("Failed to serialize history")?;
+        atomic_write_file(&self.file_path, content.as_bytes())
+    }
+
     pub fn upsert_history(&mut self, entry: &mut HistoryEntry) -> Result<()> {
+        let prev_entries = self.entries.clone();
+        let prev_created_at = entry.created_at;
+
         entry.created_at = Some(current_timestamp());
         if let Some(existing_entry) = self.entries.iter_mut().find(|e| Self::matches_entry(e, entry)) {
             *existing_entry = entry.clone();
         } else {
             self.entries.push(entry.clone());
         }
-        self.save_history()
+
+        if let Err(err) = self.save_history() {
+            self.entries = prev_entries;
+            entry.created_at = prev_created_at;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// get the history item by the job_url and name
@@ -196,9 +187,14 @@ impl History {
     where
         F: FnOnce(&mut HistoryEntry),
     {
-        if let Some(entry) = self.entries.iter_mut().find(|e| Self::matches_entry(e, info)) {
-            update_fn(entry);
-            self.save_history()
+        if let Some(idx) = self.entries.iter().position(|e| Self::matches_entry(e, info)) {
+            let prev_entry = self.entries[idx].clone();
+            update_fn(&mut self.entries[idx]);
+            if let Err(err) = self.save_history() {
+                self.entries[idx] = prev_entry;
+                return Err(err);
+            }
+            Ok(())
         } else {
             anyhow::bail!("Entry not found");
         }
@@ -408,6 +404,7 @@ impl History {
         T: AsRef<str>,
     {
         let set: HashSet<&str> = existing_projects.iter().map(|p| p.as_ref()).collect();
+        let prev_entries = self.entries.clone();
         let mut removed_names = Vec::new();
         self.entries.retain(|entry| {
             let url_matches = job_url_belongs_to_scope(&entry.job_url, base_url);
@@ -418,7 +415,10 @@ impl History {
             keep
         });
         if !removed_names.is_empty() {
-            self.save_history()?;
+            if let Err(err) = self.save_history() {
+                self.entries = prev_entries;
+                return Err(err);
+            }
         }
         Ok(removed_names)
     }

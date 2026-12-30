@@ -537,3 +537,128 @@ fn history_treats_schemeless_host_port_entries_conservatively_without_merging_or
     assert!(removed.is_empty());
     assert_eq!(history.entries.len(), 3);
 }
+
+fn set_readonly(path: &std::path::Path, readonly: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if readonly { 0o400 } else { 0o600 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+#[test]
+fn history_load_rejects_corrupt_type_error_and_future_version_without_mutating_state() {
+    for (label, content, secret_marker) in [
+        (
+            "corrupt_toml",
+            "version = 1\n[[entries]]\nname = \"secret-param-leak\"\nbroken = [",
+            Some("secret-param-leak"),
+        ),
+        (
+            "wrong_type",
+            "version = 1\n[[entries]]\njob_url = \"http://example.com/job/a\"\nname = \"a\"\ncreated_at = \"not-int\"\n",
+            None,
+        ),
+        ("future_version", "version = 99\nentries = []\n", None),
+    ] {
+        let (mut history, _temp_dir) = setup_test_history();
+        history.entries = vec![HistoryEntry {
+            job_url: format!("{BASE_URL}/job/existing"),
+            name: "existing".to_string(),
+            ..Default::default()
+        }];
+        fs::write(&history.file_path, content).unwrap();
+
+        let err = history
+            .load_history()
+            .expect_err(&format!("[{label}] load_history should fail"))
+            .to_string();
+        if let Some(secret) = secret_marker {
+            assert!(!err.contains(secret), "[{label}] error leaked raw content: {err}");
+        }
+        assert_eq!(history.entries.len(), 1, "[{label}] must not wipe in-memory state");
+        assert_eq!(history.entries[0].name, "existing");
+        assert_eq!(fs::read_to_string(&history.file_path).unwrap(), content);
+    }
+
+    // Zero-byte file remains valid empty history.
+    let (mut empty_history, _temp_dir) = setup_test_history();
+    fs::write(&empty_history.file_path, "").unwrap();
+    empty_history.load_history().unwrap();
+    assert!(empty_history.entries.is_empty());
+}
+
+#[test]
+fn history_mutations_roll_back_in_memory_state_when_save_fails() {
+    let (mut history, _temp_dir) = setup_test_history();
+    let mut initial = HistoryEntry {
+        job_url: format!("{BASE_URL}/job/alpha"),
+        name: "alpha".to_string(),
+        created_at: Some(1000),
+        completed_at: Some(1100),
+        ..Default::default()
+    };
+    history.upsert_history(&mut initial).unwrap();
+    let original_disk = fs::read_to_string(&history.file_path).unwrap();
+    let original_created = history.entries[0].created_at;
+
+    set_readonly(&history.file_path, true);
+
+    let mut new_entry = HistoryEntry {
+        job_url: format!("{BASE_URL}/job/beta"),
+        name: "beta".to_string(),
+        created_at: Some(42),
+        ..Default::default()
+    };
+    assert!(history.upsert_history(&mut new_entry).is_err());
+    assert_eq!(new_entry.created_at, Some(42));
+    assert_eq!(history.entries.len(), 1);
+    assert_eq!(history.entries[0].name, "alpha");
+
+    assert!(history.update_field(&initial, |e| e.completed_at = Some(9999)).is_err());
+    assert_eq!(history.entries[0].completed_at, Some(1100));
+    assert_eq!(history.entries[0].created_at, original_created);
+
+    assert!(history.cleanup_obsolete_projects::<&str>(&[], BASE_URL).is_err());
+    assert_eq!(history.entries.len(), 1);
+    assert_eq!(fs::read_to_string(&history.file_path).unwrap(), original_disk);
+
+    set_readonly(&history.file_path, false);
+}
+
+#[test]
+fn migrate_to_v1_rejects_invalid_structures_and_preserves_existing_param_info() {
+    for invalid in [
+        serde_json::json!({ "entries": "oops" }),
+        serde_json::json!({ "other": 1 }),
+        serde_json::json!({ "entries": [{ "name": "a", "job_url": "http://example.com/job/a", "params": { "N": 123 } }] }),
+        serde_json::json!({ "entries": [{ "name": "a", "job_url": "http://example.com/job/a", "params": "bad" }] }),
+        serde_json::json!({ "entries": [{ "name": "a", "job_url": "http://example.com/job/a", "params": { "X": { "unexpected": true } } }] }),
+    ] {
+        let mut val = invalid;
+        assert!(migrate_to_v1(&mut val).is_err());
+    }
+
+    // Existing ParamInfo objects must be preserved intact rather than turned into empty strings.
+    let mut already_v1 = serde_json::json!({
+        "entries": [{
+            "name": "a",
+            "job_url": "http://example.com/job/a",
+            "params": {
+                "BRANCH": { "value": "main", "type": "string" }
+            }
+        }]
+    });
+    migrate_to_v1(&mut already_v1).unwrap();
+    assert_eq!(
+        already_v1["entries"][0]["params"]["BRANCH"]["value"].as_str(),
+        Some("main")
+    );
+}
