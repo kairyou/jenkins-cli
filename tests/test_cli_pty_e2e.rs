@@ -11,7 +11,7 @@ use std::time::Duration;
 use rustix::termios::LocalModes;
 
 use common::mock_jenkins::{CapturedRequest, MockJenkinsServer, MockResponse};
-use pty::PtySession;
+use pty::{PtyExit, PtySession};
 use shared::{basic_auth_header, parse_cookie_header, IsolatedHome};
 
 const PTY_TEST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -280,12 +280,7 @@ token = "ci-token"
     );
 }
 
-#[tokio::test]
-async fn pty_project_menu_returns_to_service_menu_and_allows_reselecting_service_without_post() {
-    let home = IsolatedHome::new();
-    let mut server = MockJenkinsServer::start().await;
-    let root = server.url().to_string();
-
+fn write_two_services_config(home: &IsolatedHome, root: &str) {
     home.write_config(&format!(
         r#"[config]
 locale = "en-US"
@@ -304,6 +299,51 @@ user = "user-b"
 token = "token-b"
 "#
     ));
+}
+
+fn assert_clean_exit_and_terminal_restored(exit: &PtyExit) {
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
+
+    // Cursor visibility must be restored after menu exit (`\x1b[?25h` after last `\x1b[?25l`).
+    let last_hide = exit
+        .raw_output
+        .rfind("\x1b[?25l")
+        .expect("expected menu to emit cursor-hide sequence \\x1b[?25l");
+    let last_show = exit
+        .raw_output
+        .rfind("\x1b[?25h")
+        .expect("expected cursor-show sequence \\x1b[?25h in PTY output");
+    assert!(
+        last_show > last_hide,
+        "cursor-show sequence must appear after last cursor-hide sequence"
+    );
+
+    // Terminal canonical / signal / echo modes must be restored on clean exit.
+    assert!(
+        exit.local_modes.contains(LocalModes::ICANON),
+        "expected ICANON restored, got {:?}",
+        exit.local_modes
+    );
+    assert!(
+        exit.local_modes.contains(LocalModes::ISIG),
+        "expected ISIG restored, got {:?}",
+        exit.local_modes
+    );
+    assert!(
+        exit.local_modes.contains(LocalModes::ECHO),
+        "expected ECHO restored, got {:?}",
+        exit.local_modes
+    );
+}
+
+#[tokio::test]
+async fn pty_project_menu_returns_to_service_menu_and_allows_reselecting_service_without_post() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+
+    write_two_services_config(&home, &root);
 
     let alpha_projects = projects_json(&[("job-a", "Job Alpha", format!("{root}/alpha/job/job-a/"))]);
     let beta_projects = projects_json(&[("job-b", "Job Beta", format!("{root}/beta/job/job-b/"))]);
@@ -414,24 +454,7 @@ async fn pty_first_service_menu_esc_vim_quit_exits_cleanly_and_restores_terminal
     let mut server = MockJenkinsServer::start().await;
     let root = server.url().to_string();
 
-    home.write_config(&format!(
-        r#"[config]
-locale = "en-US"
-check_update = false
-
-[[jenkins]]
-name = "svc-alpha"
-url = "{root}/alpha"
-user = "user-a"
-token = "token-a"
-
-[[jenkins]]
-name = "svc-beta"
-url = "{root}/beta"
-user = "user-b"
-token = "token-b"
-"#
-    ));
+    write_two_services_config(&home, &root);
 
     let mut handler = |req: &CapturedRequest| {
         MockResponse::status(
@@ -461,39 +484,45 @@ token = "token-b"
         .await;
 
     let exit = session.wait_for_exit(&mut server, &mut handler).await;
-    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
-    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
     assert!(
         exit.recorded.is_empty(),
         "expected zero HTTP requests when quitting first service menu"
     );
+    assert_clean_exit_and_terminal_restored(&exit);
+}
 
-    // Cursor visibility must be restored after menu exit (`\x1b[?25h` after last `\x1b[?25l`).
-    let last_show = exit
-        .raw_output
-        .rfind("\x1b[?25h")
-        .expect("expected cursor-show sequence \\x1b[?25h in PTY output");
-    if let Some(last_hide) = exit.raw_output.rfind("\x1b[?25l") {
-        assert!(
-            last_show > last_hide,
-            "cursor-show sequence must appear after last cursor-hide sequence"
-        );
-    }
+#[tokio::test]
+async fn pty_first_service_menu_ctrl_c_exits_cleanly_and_restores_terminal() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
 
-    // Terminal canonical / signal / echo modes must be restored on clean exit.
+    write_two_services_config(&home, &root);
+
+    let mut handler = |req: &CapturedRequest| {
+        MockResponse::status(
+            "500 Internal Server Error",
+            format!("unexpected request: {}", req.request_line),
+        )
+    };
+
+    let mut session = PtySession::spawn(&home, &[], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "initial service menu",
+            &["Select Jenkins service", "svc-alpha", "svc-beta"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+
+    // Send a single real Ctrl+C byte (`\x03`) on the first service selection menu.
+    session.send_bytes(b"\x03").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
     assert!(
-        exit.local_modes.contains(LocalModes::ICANON),
-        "expected ICANON restored, got {:?}",
-        exit.local_modes
+        exit.recorded.is_empty(),
+        "expected zero HTTP requests when pressing Ctrl+C on first service menu"
     );
-    assert!(
-        exit.local_modes.contains(LocalModes::ISIG),
-        "expected ISIG restored, got {:?}",
-        exit.local_modes
-    );
-    assert!(
-        exit.local_modes.contains(LocalModes::ECHO),
-        "expected ECHO restored, got {:?}",
-        exit.local_modes
-    );
+    assert_clean_exit_and_terminal_restored(&exit);
 }

@@ -60,6 +60,17 @@ pub fn separator(label: &str) -> String {
     format!("{}{}", prefix, line.to_string().repeat(cols - prefix_width))
 }
 
+/// Restore cursor visibility when attached to an interactive terminal.
+fn show_cursor() {
+    use std::io::IsTerminal;
+
+    if io::stderr().is_terminal() {
+        let _ = crossterm::execute!(io::stderr(), crossterm::cursor::Show);
+    } else if io::stdout().is_terminal() {
+        let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
+    }
+}
+
 /// Prepare the terminal for an interactive prompt.
 pub fn before_prompt() {
     let _ = crossterm::terminal::disable_raw_mode();
@@ -69,5 +80,6 @@ pub fn before_prompt() {
 /// Restore terminal state before handing control back to the shell.
 pub fn restore() {
     let _ = crossterm::terminal::disable_raw_mode();
+    show_cursor();
     reset_line();
 }

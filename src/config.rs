@@ -260,6 +260,16 @@ pub(crate) async fn initialize_config_with_target(
     };
 
     if need_select {
+        #[cfg(unix)]
+        if jenkins_configs.len() > 1 {
+            // Synchronously install Tokio's process-wide SIGINT handler before the initial service
+            // menu enters `dialoguer::FuzzySelect` (before the global Ctrl+C loop starts in `cli::run`).
+            // Tokio keeps the OS handler installed for the process lifetime even after dropping the
+            // returned `Signal`, so `console`'s `raise(SIGINT)` on Ctrl+C does not terminate the process
+            // and lets `dialoguer` return `Err(Interrupted)` cleanly without triggering double-press exit.
+            let _sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|e| anyhow::anyhow!("Failed to register Ctrl+C signal handler: {}", e))?;
+        }
         persist_target = select_jenkins_service_with_target().await?;
     }
 
@@ -292,8 +302,9 @@ pub(crate) async fn select_jenkins_service_with_target() -> Result<Option<Cookie
         match selection {
             Some(idx) => (idx, services[idx].clone()),
             None => {
-                // Ctrl+C pressed at service selection - exit program
+                // Ctrl+C or Esc/q at service selection - restore terminal and exit cleanly.
                 clear_screen();
+                crate::utils::prepare_terminal_for_exit();
                 println!("{}", t!("bye"));
                 std::process::exit(0);
             }
