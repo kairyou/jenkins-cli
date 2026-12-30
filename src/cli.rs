@@ -19,7 +19,9 @@ use crate::{
         self,
         client::{JenkinsClient, PollEndReason},
         history::{History, HistoryEntry},
-        presets::{self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetSnapshot, PresetStore},
+        presets::{
+            self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetSnapshot, PresetStore, SaveFlowOutcome,
+        },
         ClientConfig, Event,
     },
     models::JenkinsConfig,
@@ -181,7 +183,7 @@ fn handle_menu_back(steps: &mut StepTracker) -> Option<bool> {
 }
 
 enum ParameterResolution {
-    Selected((HashMap<String, jenkins::ParamInfo>, Option<String>)),
+    Selected((HashMap<String, jenkins::ParamInfo>, Option<PresetSnapshot>)),
     Back,
 }
 
@@ -193,74 +195,107 @@ async fn resolve_user_parameters(
     current_parameters: Vec<jenkins::JenkinsJobParameter>,
 ) -> ParameterResolution {
     match source {
-        ParameterSource::Preset(preset) => loop {
-            let Some(action) = presets::select_preset_action(&preset).await else {
-                return ParameterResolution::Back;
-            };
-            match action {
-                PresetBuildAction::Build => {
-                    let params = presets::merge_preset_parameters(&preset, &current_parameters);
-                    return ParameterResolution::Selected((params, Some(preset.name)));
-                }
-                PresetBuildAction::Edit => {
-                    let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                    let Some(params) = prompt_job_parameters(parameter_definitions) else {
-                        continue;
-                    };
-                    return ParameterResolution::Selected((params, None));
-                }
-                PresetBuildAction::EditAndUpdate => {
-                    let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                    let Some(params) = prompt_job_parameters(parameter_definitions) else {
-                        continue;
-                    };
-                    if let Some(result) =
-                        handle_preset_save_action(presets, identity, &preset.name, params, PresetBuildAction::Update)
-                    {
-                        return ParameterResolution::Selected(result);
+        ParameterSource::Preset(preset) => {
+            // Capture raw preset snapshot before merging with Jenkins parameter definitions.
+            let base_snapshot = PresetSnapshot::from_preset(identity, &preset);
+            loop {
+                let Some(action) = presets::select_preset_action(&preset).await else {
+                    return ParameterResolution::Back;
+                };
+                match action {
+                    PresetBuildAction::Build => {
+                        let params = presets::merge_preset_parameters(&preset, &current_parameters);
+                        return ParameterResolution::Selected((params, Some(base_snapshot)));
                     }
-                }
-                PresetBuildAction::EditAndSaveAs => {
-                    let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                    let Some(params) = prompt_job_parameters(parameter_definitions) else {
-                        continue;
-                    };
-                    if let Some(result) =
-                        handle_preset_save_action(presets, identity, &preset.name, params, PresetBuildAction::SaveAs)
-                    {
-                        return ParameterResolution::Selected(result);
+                    PresetBuildAction::Edit => {
+                        let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
+                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                            continue;
+                        };
+                        return ParameterResolution::Selected((params, None));
                     }
-                }
-                PresetBuildAction::Refill => {
-                    let Some(params) = prompt_job_parameters(current_parameters.clone()) else {
-                        continue;
-                    };
-                    let Some(post_action) = presets::select_after_edit_action().await else {
-                        continue;
-                    };
-                    if let Some(result) = handle_preset_save_action(presets, identity, "", params, post_action) {
-                        return ParameterResolution::Selected(result);
+                    PresetBuildAction::EditAndUpdate => {
+                        let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
+                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                            continue;
+                        };
+                        if let Some(result) = handle_preset_save_action(
+                            presets,
+                            identity,
+                            Some(&base_snapshot),
+                            params,
+                            PresetBuildAction::Update,
+                        )
+                        .await
+                        {
+                            return ParameterResolution::Selected(result);
+                        }
+                        return ParameterResolution::Back;
                     }
-                }
-                PresetBuildAction::Update => {
-                    let params = presets::merge_preset_parameters(&preset, &current_parameters);
-                    if let Err(e) = presets.upsert_preset(identity, &preset.name, params.clone()) {
-                        eprintln!("{}", t!("update-preset-failed", "error" => e.to_string()));
-                    } else {
-                        println!("{}", t!("parameter-preset-updated", "name" => preset.name.clone()));
+                    PresetBuildAction::EditAndSaveAs => {
+                        let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
+                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                            continue;
+                        };
+                        if let Some(result) = handle_preset_save_action(
+                            presets,
+                            identity,
+                            Some(&base_snapshot),
+                            params,
+                            PresetBuildAction::SaveAs,
+                        )
+                        .await
+                        {
+                            return ParameterResolution::Selected(result);
+                        }
+                        return ParameterResolution::Back;
                     }
-                    return ParameterResolution::Selected((params, Some(preset.name)));
-                }
-                PresetBuildAction::SaveAs => {
-                    let params = presets::merge_preset_parameters(&preset, &current_parameters);
-                    if let Some(result) =
-                        handle_preset_save_action(presets, identity, &preset.name, params, PresetBuildAction::SaveAs)
-                    {
-                        return ParameterResolution::Selected(result);
+                    PresetBuildAction::Refill => {
+                        let Some(params) = prompt_job_parameters(current_parameters.clone()) else {
+                            continue;
+                        };
+                        let Some(post_action) = presets::select_after_edit_action().await else {
+                            continue;
+                        };
+                        if let Some(result) =
+                            handle_preset_save_action(presets, identity, None, params, post_action).await
+                        {
+                            return ParameterResolution::Selected(result);
+                        }
+                    }
+                    PresetBuildAction::Update => {
+                        let params = presets::merge_preset_parameters(&preset, &current_parameters);
+                        if let Some(result) = handle_preset_save_action(
+                            presets,
+                            identity,
+                            Some(&base_snapshot),
+                            params,
+                            PresetBuildAction::Update,
+                        )
+                        .await
+                        {
+                            return ParameterResolution::Selected(result);
+                        }
+                        return ParameterResolution::Back;
+                    }
+                    PresetBuildAction::SaveAs => {
+                        let params = presets::merge_preset_parameters(&preset, &current_parameters);
+                        if let Some(result) = handle_preset_save_action(
+                            presets,
+                            identity,
+                            Some(&base_snapshot),
+                            params,
+                            PresetBuildAction::SaveAs,
+                        )
+                        .await
+                        {
+                            return ParameterResolution::Selected(result);
+                        }
+                        return ParameterResolution::Back;
                     }
                 }
             }
-        },
+        }
         ParameterSource::LastBuild => {
             let Some(history_item) = history_item else {
                 return ParameterResolution::Back;
@@ -301,7 +336,9 @@ async fn resolve_user_parameters(
                             }
                             return ParameterResolution::Back;
                         };
-                        if let Some(result) = handle_preset_save_action(presets, identity, "", params, post_action) {
+                        if let Some(result) =
+                            handle_preset_save_action(presets, identity, None, params, post_action).await
+                        {
                             return ParameterResolution::Selected(result);
                         }
                     }
@@ -318,7 +355,7 @@ async fn resolve_user_parameters(
                             continue;
                         };
                         if let Some(result) =
-                            handle_preset_save_action(presets, identity, "", params, PresetBuildAction::SaveAs)
+                            handle_preset_save_action(presets, identity, None, params, PresetBuildAction::SaveAs).await
                         {
                             return ParameterResolution::Selected(result);
                         }
@@ -326,7 +363,7 @@ async fn resolve_user_parameters(
                     PresetBuildAction::SaveAs => {
                         let params = History::merge_parameters(history_item, &current_parameters);
                         if let Some(result) =
-                            handle_preset_save_action(presets, identity, "", params, PresetBuildAction::SaveAs)
+                            handle_preset_save_action(presets, identity, None, params, PresetBuildAction::SaveAs).await
                         {
                             return ParameterResolution::Selected(result);
                         }
@@ -338,7 +375,9 @@ async fn resolve_user_parameters(
                         let Some(post_action) = presets::select_after_edit_action().await else {
                             continue;
                         };
-                        if let Some(result) = handle_preset_save_action(presets, identity, "", params, post_action) {
+                        if let Some(result) =
+                            handle_preset_save_action(presets, identity, None, params, post_action).await
+                        {
                             return ParameterResolution::Selected(result);
                         }
                     }
@@ -358,7 +397,7 @@ async fn resolve_user_parameters(
             let Some(post_action) = presets::select_after_edit_action().await else {
                 return ParameterResolution::Back;
             };
-            match handle_preset_save_action(presets, identity, "", params, post_action) {
+            match handle_preset_save_action(presets, identity, None, params, post_action).await {
                 Some(result) => ParameterResolution::Selected(result),
                 None => ParameterResolution::Back,
             }
@@ -367,13 +406,13 @@ async fn resolve_user_parameters(
     }
 }
 
-fn handle_preset_save_action(
+async fn handle_preset_save_action(
     presets: &mut PresetStore,
     identity: &JobPresetIdentity,
-    current_preset_name: &str,
+    base_snapshot: Option<&PresetSnapshot>,
     params: HashMap<String, jenkins::ParamInfo>,
     action: PresetBuildAction,
-) -> Option<(HashMap<String, jenkins::ParamInfo>, Option<String>)> {
+) -> Option<(HashMap<String, jenkins::ParamInfo>, Option<PresetSnapshot>)> {
     match action {
         PresetBuildAction::Build
         | PresetBuildAction::Edit
@@ -381,33 +420,20 @@ fn handle_preset_save_action(
         | PresetBuildAction::EditAndSaveAs
         | PresetBuildAction::Refill => Some((params, None)),
         PresetBuildAction::Update => {
-            if current_preset_name.is_empty() {
+            let Some(base) = base_snapshot else {
                 return Some((params, None));
+            };
+            match presets::save_preset_update_interactive(presets, identity, base, &params, true).await {
+                SaveFlowOutcome::Saved(snapshot) => Some((params, Some(snapshot))),
+                SaveFlowOutcome::BuildWithoutSaving => Some((params, None)),
+                SaveFlowOutcome::Cancelled => None,
             }
-            if let Err(e) = presets.upsert_preset(identity, current_preset_name, params.clone()) {
-                eprintln!("{}", t!("update-preset-failed", "error" => e.to_string()));
-            } else {
-                println!(
-                    "{}",
-                    t!("parameter-preset-updated", "name" => current_preset_name.to_string())
-                );
-            }
-            Some((params, Some(current_preset_name.to_string())))
         }
         PresetBuildAction::SaveAs => {
-            let preset_name = presets::prompt_preset_name(None)?;
-            if presets.preset_exists(identity, &preset_name) {
-                println!(
-                    "{}",
-                    t!("parameter-preset-overwrite", "name" => preset_name.clone()).yellow()
-                );
-            }
-            if let Err(e) = presets.upsert_preset(identity, &preset_name, params.clone()) {
-                eprintln!("{}", t!("update-preset-failed", "error" => e.to_string()));
-                Some((params, None))
-            } else {
-                println!("{}", t!("parameter-preset-saved", "name" => preset_name.clone()));
-                Some((params, Some(preset_name)))
+            match presets::save_preset_as_new_interactive(presets, identity, &params, true, true).await {
+                SaveFlowOutcome::Saved(snapshot) => Some((params, Some(snapshot))),
+                SaveFlowOutcome::BuildWithoutSaving => Some((params, None)),
+                SaveFlowOutcome::Cancelled => None,
             }
         }
     }
@@ -566,7 +592,7 @@ async fn menu(
         // Select parameter source and build parameters. Keep this loop inside the
         // selected project so local Back actions do not restart project selection.
         steps.enter_params();
-        let (user_params, used_preset_name) = loop {
+        let (user_params, used_preset_snapshot) = loop {
             let parameter_source = if let Some(preset_name) = preset_arg {
                 match presets.find_preset(&preset_identity, preset_name) {
                     Some(preset) => ParameterSource::Preset(preset),
@@ -576,6 +602,9 @@ async fn menu(
                     }
                 }
             } else {
+                if let Err(e) = presets::run_preset_blocking(&mut presets, |s| s.load_presets()).await {
+                    eprintln!("{}: {:#}", t!("load-presets-failed"), e);
+                }
                 match presets::select_parameter_source(&presets, &preset_identity, history_item.is_some()).await {
                     Some(source) => source,
                     None => {
@@ -595,9 +624,10 @@ async fn menu(
             if preset_arg.is_some() {
                 match parameter_source {
                     ParameterSource::Preset(preset) => {
+                        let base_snapshot = PresetSnapshot::from_preset(&preset_identity, &preset);
                         break (
                             presets::merge_preset_parameters(&preset, &current_parameters),
-                            Some(preset.name),
+                            Some(base_snapshot),
                         );
                     }
                     ParameterSource::ManagePresets => unreachable!("--preset always resolves to a preset source"),
@@ -618,11 +648,6 @@ async fn menu(
                 ParameterResolution::Back => continue,
             }
         };
-
-        let used_preset_snapshot = used_preset_name
-            .as_deref()
-            .and_then(|name| presets.find_preset(&preset_identity, name))
-            .map(|preset| PresetSnapshot::from_preset(&preset_identity, &preset));
 
         // All selections completed
         break (job, job_url, user_params, preset_identity, used_preset_snapshot);

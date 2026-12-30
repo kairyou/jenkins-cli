@@ -1,3 +1,4 @@
+mod interactive_save;
 mod persistence;
 
 use anyhow::Result;
@@ -13,7 +14,10 @@ use crate::jenkins::{JenkinsJobParameter, ParamInfo};
 use crate::prompt::{self, job_parameters::prompt_job_parameters};
 use crate::utils;
 
-pub(crate) use persistence::PresetSnapshot;
+pub(crate) use interactive_save::{save_preset_as_new_interactive, save_preset_update_interactive};
+pub(crate) use persistence::{
+    PresetCreateOutcome, PresetDeleteOutcome, PresetRenameOutcome, PresetSnapshot, PresetUpdateOutcome,
+};
 
 pub const PRESETS_FILE: &str = "presets.toml";
 const CURRENT_PRESETS_VERSION: u32 = 2;
@@ -190,6 +194,13 @@ enum PresetListSelection {
     Preset(ParameterPreset),
     Create,
     Back,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SaveFlowOutcome {
+    Saved(PresetSnapshot),
+    BuildWithoutSaving,
+    Cancelled,
 }
 
 impl PresetStore {
@@ -416,73 +427,68 @@ pub async fn select_last_build_action() -> Option<PresetBuildAction> {
     ])
 }
 
+pub(super) fn confirm_action(prompt_text: String) -> Option<bool> {
+    prompt::handle_confirm_opt(prompt::with_prompt_kind(prompt::PromptKind::Confirm, || {
+        dialoguer::Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt(prompt_text)
+            .default(false)
+            .show_default(true)
+            .wait_for_newline(false)
+            .interact_opt()
+    }))
+}
+
 pub async fn manage_presets(
     store: &mut PresetStore,
     identity: &JobPresetIdentity,
     current_parameters: &[JenkinsJobParameter],
 ) {
     loop {
+        if let Err(e) = run_preset_blocking(store, |s| s.load_presets()).await {
+            eprintln!("{}: {:#}", t!("load-presets-failed"), e);
+        }
         let preset = match select_preset_for_management(store, identity) {
             None => return,
             Some(PresetListSelection::Preset(preset)) => preset,
             Some(PresetListSelection::Create) => {
-                let _ = create_preset(store, identity, current_parameters);
+                let _ = create_preset(store, identity, current_parameters).await;
                 continue;
             }
             Some(PresetListSelection::Back) => return,
         };
+        let base_snapshot = PresetSnapshot::from_preset(identity, &preset);
         while let Some(action) = select_preset_manage_action(&preset) {
             match action {
                 PresetManageAction::Edit => {
-                    if edit_preset(store, identity, &preset, current_parameters).is_none() {
+                    if edit_preset(store, identity, &preset, &base_snapshot, current_parameters)
+                        .await
+                        .is_none()
+                    {
                         continue;
                     }
                     break;
                 }
                 PresetManageAction::Delete => {
-                    let Some(confirmed) =
-                        prompt::handle_confirm_opt(prompt::with_prompt_kind(prompt::PromptKind::Confirm, || {
-                            dialoguer::Confirm::with_theme(&ColorfulTheme::default())
-                                .with_prompt(t!("delete-preset-confirm", "name" => preset.name.clone()))
-                                .default(false)
-                                .show_default(true)
-                                .wait_for_newline(false)
-                                .interact_opt()
-                        }))
+                    let Some(confirmed) = confirm_action(t!("delete-preset-confirm", "name" => preset.name.clone()))
                     else {
                         continue;
                     };
                     if confirmed {
-                        match store.delete_preset(identity, &preset.name) {
-                            Ok(true) => println!("{}", t!("parameter-preset-deleted", "name" => preset.name)),
-                            Ok(false) => println!("{}", t!("preset-not-found", "name" => preset.name).yellow()),
-                            Err(e) => eprintln!("{}", t!("update-preset-failed", "error" => e.to_string())),
-                        }
+                        delete_preset_interactive(store, identity, &base_snapshot).await;
                     }
                     break;
                 }
                 PresetManageAction::Rename => {
-                    let Some(new_name) = prompt_preset_name(Some(&preset.name)) else {
+                    if rename_preset_interactive(store, identity, &base_snapshot)
+                        .await
+                        .is_none()
+                    {
                         continue;
-                    };
-                    match store.rename_preset(identity, &preset.name, &new_name) {
-                        Ok(true) => println!(
-                            "{}",
-                            t!("parameter-preset-renamed", "old" => preset.name, "new" => new_name)
-                        ),
-                        Ok(false) => println!("{}", t!("preset-not-found", "name" => preset.name).yellow()),
-                        Err(e) => eprintln!("{}", t!("update-preset-failed", "error" => e.to_string())),
                     }
                     break;
                 }
                 PresetManageAction::Duplicate => {
-                    let Some(new_name) = prompt_unique_preset_name(store, identity) else {
-                        continue;
-                    };
-                    match store.upsert_preset(identity, &new_name, preset.params.clone()) {
-                        Ok(()) => println!("{}", t!("parameter-preset-saved", "name" => new_name)),
-                        Err(e) => eprintln!("{}", t!("update-preset-failed", "error" => e.to_string())),
-                    }
+                    let _ = save_preset_as_new_interactive(store, identity, &preset.params, false, false).await;
                     break;
                 }
                 PresetManageAction::Back => break,
@@ -495,24 +501,101 @@ pub async fn manage_presets(
     }
 }
 
-fn create_preset(
+async fn delete_preset_interactive(store: &mut PresetStore, identity: &JobPresetIdentity, base: &PresetSnapshot) {
+    let mut expected = base.clone();
+    loop {
+        let id_clone = identity.clone();
+        let exp_clone = expected.clone();
+        match run_preset_blocking(store, move |s| s.delete_preset_if_unchanged(&id_clone, &exp_clone)).await {
+            Ok(PresetDeleteOutcome::Deleted) => {
+                println!("{}", t!("parameter-preset-deleted", "name" => expected.name.clone()));
+                return;
+            }
+            Ok(PresetDeleteOutcome::AlreadyMissing) => {
+                println!("{}", t!("preset-not-found", "name" => expected.name.clone()).yellow());
+                return;
+            }
+            Ok(PresetDeleteOutcome::ConflictModified { current }) => {
+                if confirm_action(t!("preset-delete-modified-confirm", "name" => current.name.clone())) == Some(true) {
+                    expected = PresetSnapshot::from_preset(identity, &current);
+                    continue;
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("{}", t!("update-preset-failed", "error" => format!("{:#}", e)));
+                return;
+            }
+        }
+    }
+}
+
+async fn rename_preset_interactive(
+    store: &mut PresetStore,
+    identity: &JobPresetIdentity,
+    base: &PresetSnapshot,
+) -> Option<()> {
+    let mut expected = base.clone();
+    loop {
+        let new_name = prompt_preset_name(Some(&expected.name))?;
+        loop {
+            let id_clone = identity.clone();
+            let exp_clone = expected.clone();
+            let new_clone = new_name.clone();
+            match run_preset_blocking(store, move |s| {
+                s.rename_preset_if_unchanged(&id_clone, &exp_clone, &new_clone)
+            })
+            .await
+            {
+                Ok(PresetRenameOutcome::Renamed) => {
+                    println!(
+                        "{}",
+                        t!("parameter-preset-renamed", "old" => expected.name.clone(), "new" => new_name)
+                    );
+                    return Some(());
+                }
+                Ok(PresetRenameOutcome::SourceMissing) => {
+                    println!("{}", t!("preset-not-found", "name" => expected.name.clone()).yellow());
+                    return Some(());
+                }
+                Ok(PresetRenameOutcome::TargetAlreadyExists) => {
+                    println!("{}", t!("parameter-preset-exists", "name" => new_name).yellow());
+                    break;
+                }
+                Ok(PresetRenameOutcome::ConflictModified { current }) => {
+                    if confirm_action(
+                        t!("preset-rename-modified-confirm", "name" => current.name.clone(), "new" => new_name.clone()),
+                    ) == Some(true)
+                    {
+                        expected = PresetSnapshot::from_preset(identity, &current);
+                        continue;
+                    }
+                    return Some(());
+                }
+                Err(e) => {
+                    eprintln!("{}", t!("update-preset-failed", "error" => format!("{:#}", e)));
+                    return Some(());
+                }
+            }
+        }
+    }
+}
+
+async fn create_preset(
     store: &mut PresetStore,
     identity: &JobPresetIdentity,
     current_parameters: &[JenkinsJobParameter],
 ) -> Option<()> {
     let params = prompt_job_parameters(current_parameters.to_vec())?;
-    let name = prompt_unique_preset_name(store, identity)?;
-    match store.upsert_preset(identity, &name, params) {
-        Ok(()) => println!("{}", t!("parameter-preset-saved", "name" => name)),
-        Err(e) => eprintln!("{}", t!("update-preset-failed", "error" => e.to_string())),
-    }
+    let _ = save_preset_as_new_interactive(store, identity, &params, false, false).await;
     Some(())
 }
 
-fn edit_preset(
+async fn edit_preset(
     store: &mut PresetStore,
     identity: &JobPresetIdentity,
     preset: &ParameterPreset,
+    base_snapshot: &PresetSnapshot,
     current_parameters: &[JenkinsJobParameter],
 ) -> Option<()> {
     println!("{}: {}", t!("parameter-preset").bold(), preset.name.bold().green());
@@ -522,16 +605,11 @@ fn edit_preset(
     let params = prompt_job_parameters(definitions)?;
 
     match select_preset_edit_save_action()? {
-        PresetEditSaveAction::Update => match store.upsert_preset(identity, &preset.name, params) {
-            Ok(()) => println!("{}", t!("parameter-preset-updated", "name" => preset.name.clone())),
-            Err(e) => eprintln!("{}", t!("update-preset-failed", "error" => e.to_string())),
-        },
+        PresetEditSaveAction::Update => {
+            let _ = save_preset_update_interactive(store, identity, base_snapshot, &params, false).await;
+        }
         PresetEditSaveAction::SaveAs => {
-            let name = prompt_unique_preset_name(store, identity)?;
-            match store.upsert_preset(identity, &name, params) {
-                Ok(()) => println!("{}", t!("parameter-preset-saved", "name" => name)),
-                Err(e) => eprintln!("{}", t!("update-preset-failed", "error" => e.to_string())),
-            }
+            let _ = save_preset_as_new_interactive(store, identity, &params, false, false).await;
         }
         PresetEditSaveAction::Cancel => {}
     }
@@ -661,16 +739,6 @@ fn format_preset_item(preset: &ParameterPreset) -> String {
 
 fn format_preset_timestamp(timestamp: i64) -> String {
     utils::format_local_timestamp(timestamp, "%Y-%m-%d %H:%M").unwrap_or_else(|| "-".to_string())
-}
-
-fn prompt_unique_preset_name(store: &PresetStore, identity: &JobPresetIdentity) -> Option<String> {
-    loop {
-        let name = prompt_preset_name(None)?;
-        if !store.preset_exists(identity, &name) {
-            return Some(name);
-        }
-        println!("{}", t!("parameter-preset-exists", "name" => name).yellow());
-    }
 }
 
 pub fn apply_preset_defaults(
