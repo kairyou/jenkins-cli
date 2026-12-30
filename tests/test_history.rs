@@ -363,3 +363,177 @@ fn test_invalid_yaml_history_keeps_original_file() {
         assert!(!toml_path.exists());
     }
 }
+
+#[test]
+fn history_isolates_services_by_origin_port_context_path_and_sibling_prefix() {
+    let (mut history, _temp_dir) = setup_test_history();
+    history.entries = vec![
+        HistoryEntry {
+            job_url: "https://ci.example.com/jenkins/job/app".to_string(),
+            name: "app".to_string(),
+            created_at: Some(1000),
+            ..Default::default()
+        },
+        HistoryEntry {
+            job_url: "https://ci.example.com/jenkins/job/team/job/nested/".to_string(),
+            name: "team/nested".to_string(),
+            created_at: Some(2000),
+            ..Default::default()
+        },
+        HistoryEntry {
+            job_url: "https://ci.example.com/jenkins-staging/job/app".to_string(),
+            name: "app".to_string(),
+            created_at: Some(9000),
+            ..Default::default()
+        },
+        HistoryEntry {
+            job_url: "https://ci.example.com/jenkins/sub/job/app".to_string(),
+            name: "app".to_string(),
+            created_at: Some(8000),
+            ..Default::default()
+        },
+        HistoryEntry {
+            job_url: "http://ci.example.com/jenkins/job/app".to_string(),
+            name: "app".to_string(),
+            created_at: Some(7000),
+            ..Default::default()
+        },
+        HistoryEntry {
+            job_url: "https://ci.example.com:8443/jenkins/job/app".to_string(),
+            name: "app".to_string(),
+            created_at: Some(6000),
+            ..Default::default()
+        },
+        HistoryEntry {
+            job_url: "https://ci.example.com/job/app".to_string(),
+            name: "app".to_string(),
+            created_at: Some(5000),
+            ..Default::default()
+        },
+    ];
+
+    // Effective default port :443 + trailing slash matches `/jenkins` and nested jobs only.
+    let ctx_recent: Vec<&str> = history
+        .get_recent_histories("https://ci.example.com:443/jenkins/", None)
+        .into_iter()
+        .map(|entry| entry.job_url.as_str())
+        .collect();
+    assert_eq!(
+        ctx_recent,
+        vec![
+            "https://ci.example.com/jenkins/job/team/job/nested/",
+            "https://ci.example.com/jenkins/job/app",
+        ]
+    );
+
+    // Root service must NOT swallow `/jenkins` or `/jenkins-staging` entries.
+    let root_recent: Vec<&str> = history
+        .get_recent_histories("https://ci.example.com/", None)
+        .into_iter()
+        .map(|entry| entry.job_url.as_str())
+        .collect();
+    assert_eq!(root_recent, vec!["https://ci.example.com/job/app"]);
+
+    // Full Job URL lookup handles trailing slash and effective port, without relaxing job scope.
+    let nested_query = HistoryEntry {
+        job_url: "https://ci.example.com/jenkins/job/team/job/nested".to_string(),
+        name: "team/nested".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        history
+            .get_history(&nested_query, "https://ci.example.com:443/jenkins/job/team/job/nested")
+            .map(|entry| entry.created_at),
+        Some(Some(2000))
+    );
+    assert_eq!(
+        history
+            .get_history(&nested_query, "https://ci.example.com/jenkins")
+            .map(|entry| entry.created_at),
+        Some(Some(2000))
+    );
+    // Parent folder URL must not match nested child job; sibling/wrong-scheme/wrong-port must not match.
+    assert!(history
+        .get_history(&nested_query, "https://ci.example.com/jenkins/job/team")
+        .is_none());
+    assert!(history
+        .get_history(&nested_query, "https://ci.example.com/jenkins-staging")
+        .is_none());
+    assert!(history
+        .get_history(&nested_query, "http://ci.example.com/jenkins")
+        .is_none());
+    assert!(history
+        .get_history(&nested_query, "https://ci.example.com:8443/jenkins")
+        .is_none());
+
+    // Direct cleanup on `/jenkins` removes only obsolete entries belonging to `/jenkins`.
+    let removed = history
+        .cleanup_obsolete_projects(&["app"], "https://ci.example.com/jenkins/")
+        .unwrap();
+    assert_eq!(removed, vec!["team/nested".to_string()]);
+    let remaining_urls: Vec<&str> = history.entries.iter().map(|entry| entry.job_url.as_str()).collect();
+    assert_eq!(
+        remaining_urls,
+        vec![
+            "https://ci.example.com/jenkins/job/app",
+            "https://ci.example.com/jenkins-staging/job/app",
+            "https://ci.example.com/jenkins/sub/job/app",
+            "http://ci.example.com/jenkins/job/app",
+            "https://ci.example.com:8443/jenkins/job/app",
+            "https://ci.example.com/job/app",
+        ]
+    );
+}
+
+#[test]
+fn history_treats_schemeless_host_port_entries_conservatively_without_merging_or_prefix_deleting() {
+    let (mut history, _temp_dir) = setup_test_history();
+    let mut entry_a1 = HistoryEntry {
+        job_url: "ci.example.com:8080/ci/job/a".to_string(),
+        name: "a".to_string(),
+        display_name: Some("first".to_string()),
+        ..Default::default()
+    };
+    let mut entry_a2 = HistoryEntry {
+        job_url: "ci.example.com:8443/other/job/a".to_string(),
+        name: "a".to_string(),
+        display_name: Some("second".to_string()),
+        ..Default::default()
+    };
+    let mut entry_b = HistoryEntry {
+        job_url: "ci.example.com:9000/ci/job/b".to_string(),
+        name: "b".to_string(),
+        display_name: Some("third".to_string()),
+        ..Default::default()
+    };
+
+    history.upsert_history(&mut entry_a1).unwrap();
+    history.upsert_history(&mut entry_a2).unwrap();
+    history.upsert_history(&mut entry_b).unwrap();
+    assert_eq!(
+        history.entries.len(),
+        3,
+        "distinct schemeless host:port entries must never merge on upsert"
+    );
+
+    assert_eq!(
+        history
+            .get_history(&entry_a1, "ci.example.com:8080/ci/job/a/")
+            .and_then(|e| e.display_name),
+        Some("first".to_string())
+    );
+    assert_eq!(
+        history
+            .get_history(&entry_a2, "ci.example.com:8443/other/job/a")
+            .and_then(|e| e.display_name),
+        Some("second".to_string())
+    );
+    assert!(history.get_history(&entry_a1, "ci.example.com:8080/ci").is_none());
+    assert!(history.get_recent_histories("ci.example.com:8080/ci", None).is_empty());
+
+    let removed = history
+        .cleanup_obsolete_projects::<&str>(&[], "ci.example.com:8080/ci")
+        .unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(history.entries.len(), 3);
+}
