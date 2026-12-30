@@ -1,3 +1,5 @@
+pub(crate) mod lock;
+
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
