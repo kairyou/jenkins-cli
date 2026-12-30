@@ -54,7 +54,9 @@ impl JenkinsClient {
 
     async fn send_request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
         let response = builder.send().await?;
-        self.cookie_store.update_from_response(&response, &self.base_url);
+        self.cookie_store
+            .update_from_response_async(&response, &self.base_url)
+            .await;
         Ok(response)
     }
 
@@ -408,7 +410,7 @@ impl JenkinsClient {
         // Apply extracted cookies; if empty, rely on Set-Cookie headers instead.
         if !config.cookie_updates.is_empty() {
             let updates = self.extract_cookie_updates(response, &config.cookie_updates).await?;
-            self.cookie_store.update_from_pairs(updates, &self.base_url);
+            self.cookie_store.update_from_pairs_async(updates, &self.base_url).await;
         }
         Ok(true)
     }
