@@ -18,6 +18,7 @@ pub mod jenkins;
 pub mod migrations;
 #[doc(hidden)]
 pub mod models;
+mod persistence;
 #[doc(hidden)]
 pub mod prompt;
 #[doc(hidden)]
