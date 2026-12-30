@@ -98,6 +98,10 @@ Runtime data is stored in:
 ~/.jenkins-cli/presets.toml   # user-saved parameter presets
 ```
 
+When migrating legacy configuration or history, the CLI validates the converted data and saves the original bytes beside the source in `<filename>.bak`. Normal reads and saves do not create backups. Keep backups private because they can contain credentials or build parameters.
+
+If a backup differs from the source, migration stops. Compare the files and move the backup to a safe location before retrying. If the CLI reports that it kept the old source after migration, check both files before removing it. The CLI prefers an existing current TOML file, so restoring a legacy source alone will not replace current data.
+
 ## Configuration
 
 Create a file named `.jenkins.toml` in your home directory with the following content:
