@@ -19,7 +19,7 @@ use crate::{
         self,
         client::{JenkinsClient, PollEndReason},
         history::{History, HistoryEntry},
-        presets::{self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetStore},
+        presets::{self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetSnapshot, PresetStore},
         ClientConfig, Event,
     },
     models::JenkinsConfig,
@@ -414,12 +414,12 @@ fn handle_preset_save_action(
 }
 
 // Keep filesystem operations and bounded lock waits off Tokio worker threads.
-async fn history_task<T: Send + 'static>(
+async fn blocking_io_task<T: Send + 'static>(
     task: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
     tokio::task::spawn_blocking(task)
         .await
-        .map_err(|_| anyhow::anyhow!("History task failed"))?
+        .map_err(|_| anyhow::anyhow!("Background I/O task failed"))?
 }
 
 /// Main menu
@@ -486,7 +486,7 @@ async fn menu(
     // println!("config.url: {}", config.url); // client.read().await.base_url
     let enable_history = jenkins_config.enable_history.unwrap_or(true);
     let history = if enable_history {
-        match history_task(History::new).await {
+        match blocking_io_task(History::new).await {
             Ok(history) => Some(history),
             Err(e) => {
                 if !HISTORY_LOAD_WARNED.swap(true, Ordering::SeqCst) {
@@ -498,7 +498,7 @@ async fn menu(
     } else {
         None
     };
-    let mut presets = match PresetStore::new() {
+    let mut presets = match blocking_io_task(PresetStore::new).await {
         Ok(presets) => presets,
         Err(e) => {
             eprintln!("{}: {:#}", t!("load-presets-failed"), e);
@@ -513,7 +513,7 @@ async fn menu(
         .await;
 
     // Main selection loop - allows going back from param selection to project selection
-    let (job, job_url, user_params, preset_identity, used_preset_name) = 'project: loop {
+    let (job, job_url, user_params, preset_identity, used_preset_snapshot) = 'project: loop {
         // Step 1: Select project
         steps.enter_project();
         let job = match get_project(&client, &jenkins_config, history.as_ref()).await {
@@ -619,8 +619,13 @@ async fn menu(
             }
         };
 
+        let used_preset_snapshot = used_preset_name
+            .as_deref()
+            .and_then(|name| presets.find_preset(&preset_identity, name))
+            .map(|preset| PresetSnapshot::from_preset(&preset_identity, &preset));
+
         // All selections completed
-        break (job, job_url, user_params, preset_identity, used_preset_name);
+        break (job, job_url, user_params, preset_identity, used_preset_snapshot);
     };
 
     // clear_screen();
@@ -639,7 +644,7 @@ async fn menu(
             created_at: Some(0),
             completed_at: Some(0),
         };
-        match history_task(move || {
+        match blocking_io_task(move || {
             let receipt = history.record_build_start(&mut history_param)?;
             Ok((history, receipt))
         })
@@ -655,9 +660,14 @@ async fn menu(
         None
     };
 
-    if let Some(preset_name) = used_preset_name.as_deref() {
-        if let Err(e) = presets.mark_preset_used(&preset_identity, preset_name) {
-            eprintln!("{}", t!("update-preset-failed", "error" => e.to_string()));
+    if let Some(used_snapshot) = used_preset_snapshot {
+        let id_clone = preset_identity.clone();
+        if let Err(e) = presets::run_preset_blocking(&mut presets, move |s| {
+            s.mark_preset_used_if_unchanged(&id_clone, &used_snapshot)
+        })
+        .await
+        {
+            eprintln!("{}", t!("update-preset-failed", "error" => format!("{:#}", e)));
         }
     }
 
@@ -701,7 +711,7 @@ async fn menu(
             // stop loop
             if let Some((mut history, receipt)) = recorded_history {
                 let completed_at = current_timestamp();
-                if let Err(e) = history_task(move || history.record_build_completed(&receipt, completed_at)).await {
+                if let Err(e) = blocking_io_task(move || history.record_build_completed(&receipt, completed_at)).await {
                     eprintln!("Failed to update completed_at: {e:#}");
                 }
             }
