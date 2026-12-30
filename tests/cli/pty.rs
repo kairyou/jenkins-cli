@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::time::{timeout, Instant};
 
-use crate::common::mock_jenkins::{CapturedRequest, MockJenkinsServer, MockResponse};
+use crate::common::mock_jenkins::{CapturedRequest, IncomingRequest, MockJenkinsServer, MockResponse};
 use crate::shared::{isolated_unix_command, strip_ansi, IsolatedHome};
 
 const PTY_ROWS: u16 = 32;
@@ -15,6 +15,17 @@ const TERMIOS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PTY_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTIC_CHARS: usize = 4096;
+
+pub enum MockReply {
+    Respond(MockResponse),
+    Hold,
+}
+
+impl From<MockResponse> for MockReply {
+    fn from(response: MockResponse) -> Self {
+        Self::Respond(response)
+    }
+}
 
 pub struct PtyExit {
     pub status_code: Option<i32>,
@@ -33,6 +44,7 @@ pub struct PtySession {
     pty_eof: bool,
     exited: bool,
     recorded: Vec<CapturedRequest>,
+    held_requests: Vec<IncomingRequest>,
 }
 
 fn is_pty_eof(error: &std::io::Error) -> bool {
@@ -69,14 +81,19 @@ impl PtySession {
             pty_eof: false,
             exited: false,
             recorded: Vec::new(),
+            held_requests: Vec::new(),
         }
     }
 
-    fn new_plain_output(&self) -> String {
+    pub fn new_plain_output(&self) -> String {
         strip_ansi(&String::from_utf8_lossy(&self.raw_output[self.cursor..]))
     }
 
-    fn is_raw_key_mode(&self) -> bool {
+    pub fn recorded_requests(&self) -> &[CapturedRequest] {
+        &self.recorded
+    }
+
+    pub fn is_raw_key_mode(&self) -> bool {
         tcgetattr(&self.pty)
             .map(|termios| {
                 !termios.local_modes.contains(LocalModes::ICANON) && !termios.local_modes.contains(LocalModes::ISIG)
@@ -131,23 +148,25 @@ impl PtySession {
         }
     }
 
-    /// Wait until newly arrived PTY output contains every expected marker AND the terminal
-    /// has switched into key-reading mode (`!ICANON && !ISIG`), while concurrently serving mock HTTP.
-    pub async fn wait_for_prompt_ready<M>(
+    /// Wait until `pred(self)` becomes true while concurrently serving mock HTTP requests
+    /// and draining PTY output under the session's unified deadline.
+    pub async fn wait_until<M, R, F>(
         &mut self,
         step_label: &str,
-        expected_markers: &[&str],
         server: &mut MockJenkinsServer,
         handler: &mut M,
+        mut pred: F,
     ) where
-        M: FnMut(&CapturedRequest) -> MockResponse,
+        M: FnMut(&CapturedRequest) -> R,
+        R: Into<MockReply>,
+        F: FnMut(&Self) -> bool,
     {
         loop {
-            if self.matches_prompt_ready(expected_markers) {
+            if pred(self) {
                 return;
             }
             let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
-                self.kill_and_panic(step_label, "timed out before prompt became ready")
+                self.kill_and_panic(step_label, "timed out before condition became true")
                     .await;
             };
             if let Some(status) = self
@@ -155,7 +174,7 @@ impl PtySession {
                 .await
             {
                 self.drain_trailing_pty_best_effort(Duration::from_millis(500)).await;
-                if self.matches_prompt_ready(expected_markers) {
+                if pred(self) {
                     return;
                 }
                 self.panic_with_diagnostics(
@@ -166,6 +185,24 @@ impl PtySession {
         }
     }
 
+    /// Wait until newly arrived PTY output contains every expected marker AND the terminal
+    /// has switched into key-reading mode (`!ICANON && !ISIG`), while concurrently serving mock HTTP.
+    pub async fn wait_for_prompt_ready<M, R>(
+        &mut self,
+        step_label: &str,
+        expected_markers: &[&str],
+        server: &mut MockJenkinsServer,
+        handler: &mut M,
+    ) where
+        M: FnMut(&CapturedRequest) -> R,
+        R: Into<MockReply>,
+    {
+        self.wait_until(step_label, server, handler, |session| {
+            session.matches_prompt_ready(expected_markers)
+        })
+        .await;
+    }
+
     fn matches_prompt_ready(&self, expected_markers: &[&str]) -> bool {
         let new_plain = self.new_plain_output();
         expected_markers.iter().all(|marker| new_plain.contains(marker)) && self.is_raw_key_mode()
@@ -173,14 +210,15 @@ impl PtySession {
 
     /// Send `Esc` to enter `dialoguer` vim mode, wait for the prompt redraw in new output,
     /// then send `q` to cancel/back out of the current `FuzzySelect` cleanly.
-    pub async fn quit_fuzzy_select_via_vim<M>(
+    pub async fn quit_fuzzy_select_via_vim<M, R>(
         &mut self,
         step_label: &str,
         redraw_marker: &str,
         server: &mut MockJenkinsServer,
         handler: &mut M,
     ) where
-        M: FnMut(&CapturedRequest) -> MockResponse,
+        M: FnMut(&CapturedRequest) -> R,
+        R: Into<MockReply>,
     {
         self.send_bytes(b"\x1b").await;
         self.wait_for_prompt_ready(
@@ -194,9 +232,10 @@ impl PtySession {
     }
 
     /// Serve mock HTTP requests and drain PTY output until the child process exits within the deadline.
-    pub async fn wait_for_exit<M>(mut self, server: &mut MockJenkinsServer, handler: &mut M) -> PtyExit
+    pub async fn wait_for_exit<M, R>(mut self, server: &mut MockJenkinsServer, handler: &mut M) -> PtyExit
     where
-        M: FnMut(&CapturedRequest) -> MockResponse,
+        M: FnMut(&CapturedRequest) -> R,
+        R: Into<MockReply>,
     {
         let status = loop {
             let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
@@ -231,7 +270,7 @@ impl PtySession {
         }
     }
 
-    async fn drive_once<M>(
+    async fn drive_once<M, R>(
         &mut self,
         step_label: &str,
         wait_cap: Duration,
@@ -239,7 +278,8 @@ impl PtySession {
         handler: &mut M,
     ) -> Option<ExitStatus>
     where
-        M: FnMut(&CapturedRequest) -> MockResponse,
+        M: FnMut(&CapturedRequest) -> R,
+        R: Into<MockReply>,
     {
         let mut buf = [0u8; 4096];
         tokio::select! {
@@ -253,9 +293,12 @@ impl PtySession {
                         headers: req.headers.clone(),
                         body: req.body.clone(),
                     };
-                    let reply = handler(&captured);
+                    let reply: MockReply = handler(&captured).into();
                     self.recorded.push(captured);
-                    req.respond(reply);
+                    match reply {
+                        MockReply::Respond(response) => req.respond(response),
+                        MockReply::Hold => self.held_requests.push(req),
+                    }
                 }
                 None
             }
