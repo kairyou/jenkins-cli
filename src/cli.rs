@@ -76,7 +76,13 @@ pub async fn run() {
     notify_if_update_available(); // before loading config
 
     let (global_config, service_step_enabled, mut cookie_persist_target) =
-        config::initialize_config_with_target(&matches).await.unwrap();
+        match config::initialize_config_with_target(&matches).await {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("Failed to initialize configuration: {}", e);
+                std::process::exit(1);
+            }
+        };
     let should_check_update = global_config.check_update.unwrap_or(true);
 
     clear_screen();
