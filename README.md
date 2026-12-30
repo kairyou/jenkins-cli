@@ -102,7 +102,7 @@ When migrating legacy configuration or history, the CLI validates the converted 
 
 If a backup differs from the source, migration stops. Compare the files and move the backup to a safe location before retrying. If the CLI reports that it kept the old source after migration, check both files before removing it. The CLI prefers an existing current TOML file, so restoring a legacy source alone will not replace current data.
 
-Concurrent CLI runs coordinate writes to `history.toml` via a private `.history.toml.lock` file in `~/.jenkins-cli/` (kept alongside `history.toml`, and not created when `enable_history = false`) and track a per-build `run_id` so overlapping builds do not overwrite each other's parameters or `completed_at`.
+Concurrent CLI runs coordinate writes to `history.toml` and `presets.toml` via private `.history.toml.lock` and `.presets.toml.lock` files in `~/.jenkins-cli/` (kept alongside the data files; `.history.toml.lock` is not created when `enable_history = false`). `history.toml` tracks a per-build `run_id` so overlapping builds do not overwrite each other's parameters or `completed_at`, and interactive preset edits detect concurrent modifications or deletions and prompt to save under a new name, overwrite after confirmation, build once without saving, or cancel.
 
 ## Configuration
 

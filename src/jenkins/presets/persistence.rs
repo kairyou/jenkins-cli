@@ -61,6 +61,34 @@ impl PresetSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PresetCreateOutcome {
+    Created(ParameterPreset),
+    AlreadyExists(ParameterPreset),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PresetUpdateOutcome {
+    Updated(ParameterPreset),
+    ConflictModified { current: ParameterPreset },
+    ConflictMissing,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PresetDeleteOutcome {
+    Deleted,
+    ConflictModified { current: ParameterPreset },
+    AlreadyMissing,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PresetRenameOutcome {
+    Renamed,
+    ConflictModified { current: ParameterPreset },
+    SourceMissing,
+    TargetAlreadyExists,
+}
+
 fn parse_presets_jobs(path: &Path, raw_content: &str) -> Result<Vec<JobPresets>> {
     if raw_content.trim().is_empty() {
         return Ok(vec![]);
@@ -245,6 +273,77 @@ impl PresetStore {
         })
     }
 
+    pub(crate) fn create_preset_if_absent(
+        &mut self,
+        identity: &JobPresetIdentity,
+        preset_name: &str,
+        params: HashMap<String, ParamInfo>,
+    ) -> Result<PresetCreateOutcome> {
+        let name = preset_name.trim();
+        if name.is_empty() {
+            bail!("Preset name cannot be empty");
+        }
+
+        self.mutate_locked(false, |jobs| {
+            if let Some(existing) = jobs
+                .iter()
+                .find(|job| Self::matches_job(job, identity))
+                .and_then(|job| job.presets.iter().find(|preset| preset.name == name))
+                .cloned()
+            {
+                return Ok((false, PresetCreateOutcome::AlreadyExists(existing)));
+            }
+
+            let now = current_timestamp();
+            let created = ParameterPreset {
+                name: name.to_string(),
+                description: None,
+                params,
+                created_at: Some(now),
+                updated_at: Some(now),
+                last_used_at: None,
+            };
+            let job = ensure_job_in_list(jobs, identity);
+            job.last_preset = Some(name.to_string());
+            job.presets.push(created.clone());
+            Ok((true, PresetCreateOutcome::Created(created)))
+        })
+    }
+
+    pub(crate) fn update_preset_if_unchanged(
+        &mut self,
+        identity: &JobPresetIdentity,
+        expected: &PresetSnapshot,
+        params: HashMap<String, ParamInfo>,
+    ) -> Result<PresetUpdateOutcome> {
+        self.mutate_locked(false, |jobs| {
+            let Some(job) = jobs.iter_mut().find(|job| Self::matches_job(job, identity)) else {
+                return Ok((false, PresetUpdateOutcome::ConflictMissing));
+            };
+            let Some(idx) = job.presets.iter().position(|preset| preset.name == expected.name) else {
+                return Ok((false, PresetUpdateOutcome::ConflictMissing));
+            };
+            if !expected.matches_preset(job, &job.presets[idx]) {
+                return Ok((
+                    false,
+                    PresetUpdateOutcome::ConflictModified {
+                        current: job.presets[idx].clone(),
+                    },
+                ));
+            }
+
+            let now = current_timestamp();
+            job.job_name = identity.job_name.clone();
+            job.display_name = identity.display_name.clone();
+            job.last_preset = Some(expected.name.clone());
+            let existing = &mut job.presets[idx];
+            existing.params = params;
+            existing.updated_at = Some(now);
+            let updated = existing.clone();
+            Ok((true, PresetUpdateOutcome::Updated(updated)))
+        })
+    }
+
     pub(super) fn mark_preset_used_locked(&mut self, identity: &JobPresetIdentity, preset_name: &str) -> Result<()> {
         let name = preset_name.trim();
         self.mutate_locked(false, |jobs| {
@@ -299,6 +398,33 @@ impl PresetStore {
         })
     }
 
+    pub(crate) fn delete_preset_if_unchanged(
+        &mut self,
+        identity: &JobPresetIdentity,
+        expected: &PresetSnapshot,
+    ) -> Result<PresetDeleteOutcome> {
+        self.mutate_locked(false, |jobs| {
+            let Some(job) = jobs.iter_mut().find(|job| Self::matches_job(job, identity)) else {
+                return Ok((false, PresetDeleteOutcome::AlreadyMissing));
+            };
+            let Some(idx) = job.presets.iter().position(|preset| preset.name == expected.name) else {
+                return Ok((false, PresetDeleteOutcome::AlreadyMissing));
+            };
+            if !expected.matches_preset(job, &job.presets[idx]) {
+                return Ok((
+                    false,
+                    PresetDeleteOutcome::ConflictModified {
+                        current: job.presets[idx].clone(),
+                    },
+                ));
+            }
+
+            job.presets.remove(idx);
+            recompute_last_preset_after_removal(job, &expected.name);
+            Ok((true, PresetDeleteOutcome::Deleted))
+        })
+    }
+
     pub(super) fn rename_preset_locked(
         &mut self,
         identity: &JobPresetIdentity,
@@ -327,6 +453,45 @@ impl PresetStore {
                 }
             }
             Ok((renamed, renamed))
+        })
+    }
+
+    pub(crate) fn rename_preset_if_unchanged(
+        &mut self,
+        identity: &JobPresetIdentity,
+        expected: &PresetSnapshot,
+        new_name: &str,
+    ) -> Result<PresetRenameOutcome> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            bail!("Preset name cannot be empty");
+        }
+
+        self.mutate_locked(false, |jobs| {
+            let Some(job) = jobs.iter_mut().find(|job| Self::matches_job(job, identity)) else {
+                return Ok((false, PresetRenameOutcome::SourceMissing));
+            };
+            let Some(idx) = job.presets.iter().position(|preset| preset.name == expected.name) else {
+                return Ok((false, PresetRenameOutcome::SourceMissing));
+            };
+            if !expected.matches_preset(job, &job.presets[idx]) {
+                return Ok((
+                    false,
+                    PresetRenameOutcome::ConflictModified {
+                        current: job.presets[idx].clone(),
+                    },
+                ));
+            }
+            if expected.name != new_name && job.presets.iter().any(|preset| preset.name == new_name) {
+                return Ok((false, PresetRenameOutcome::TargetAlreadyExists));
+            }
+
+            job.presets[idx].name = new_name.to_string();
+            job.presets[idx].updated_at = Some(current_timestamp());
+            if job.last_preset.as_deref() == Some(expected.name.as_str()) {
+                job.last_preset = Some(new_name.to_string());
+            }
+            Ok((true, PresetRenameOutcome::Renamed))
         })
     }
 
