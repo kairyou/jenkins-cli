@@ -413,6 +413,15 @@ fn handle_preset_save_action(
     }
 }
 
+// Keep filesystem operations and bounded lock waits off Tokio worker threads.
+async fn history_task<T: Send + 'static>(
+    task: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|_| anyhow::anyhow!("History task failed"))?
+}
+
 /// Main menu
 async fn menu(
     service_step_enabled: bool,
@@ -476,8 +485,8 @@ async fn menu(
     let client = std::sync::Arc::new(tokio::sync::RwLock::new(client));
     // println!("config.url: {}", config.url); // client.read().await.base_url
     let enable_history = jenkins_config.enable_history.unwrap_or(true);
-    let mut history = if enable_history {
-        match History::new() {
+    let history = if enable_history {
+        match history_task(History::new).await {
             Ok(history) => Some(history),
             Err(e) => {
                 if !HISTORY_LOAD_WARNED.swap(true, Ordering::SeqCst) {
@@ -621,8 +630,7 @@ async fn menu(
 
     notify_if_update_available(); // before trigger build
 
-    let mut history_recorded = false;
-    if let Some(history) = history.as_mut() {
+    let recorded_history = if let Some(mut history) = history {
         let mut history_param = HistoryEntry {
             job_url: job_url.clone(),
             name: job.name.clone(),
@@ -631,12 +639,21 @@ async fn menu(
             created_at: Some(0),
             completed_at: Some(0),
         };
-        if let Err(e) = history.upsert_history(&mut history_param) {
-            eprintln!("{}", t!("update-history-failed", "error" => e.to_string()));
-        } else {
-            history_recorded = true;
+        match history_task(move || {
+            let receipt = history.record_build_start(&mut history_param)?;
+            Ok((history, receipt))
+        })
+        .await
+        {
+            Ok(recorded) => Some(recorded),
+            Err(e) => {
+                eprintln!("{}", t!("update-history-failed", "error" => format!("{:#}", e)));
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
     if let Some(preset_name) = used_preset_name.as_deref() {
         if let Err(e) = presets.mark_preset_used(&preset_identity, preset_name) {
@@ -682,20 +699,10 @@ async fn menu(
         Ok(_) => {
             CTRL_C.finish_polling();
             // stop loop
-            if history_recorded {
-                if let Some(history) = history.as_mut() {
-                    if let Err(e) = history.update_field(
-                        &HistoryEntry {
-                            name: job.name.clone(),
-                            job_url: job_url.clone(),
-                            ..Default::default()
-                        },
-                        |entry| {
-                            entry.completed_at = Some(current_timestamp());
-                        },
-                    ) {
-                        eprintln!("Failed to update completed_at: {}", e);
-                    }
+            if let Some((mut history, receipt)) = recorded_history {
+                let completed_at = current_timestamp();
+                if let Err(e) = history_task(move || history.record_build_completed(&receipt, completed_at)).await {
+                    eprintln!("Failed to update completed_at: {e:#}");
                 }
             }
         }

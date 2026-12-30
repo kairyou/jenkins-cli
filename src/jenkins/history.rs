@@ -1,22 +1,22 @@
-use anyhow::{Context, Result};
+mod persistence;
+
+use anyhow::Result;
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::config::ensure_data_dir;
 use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
-use crate::migrations::{migrate_history, CURRENT_HISTORY_VERSION};
-use crate::persistence::lock::FileLock;
-use crate::persistence::{
-    atomic_write_file, create_file_if_absent, format_toml_parse_error, read_regular_file_to_string, CreateOutcome,
-};
 use crate::prompt;
 use crate::utils::{
-    self, current_timestamp, is_job_path_segments, normalized_path_segments, parse_http_url, raw_urls_match_exact,
-    same_http_origin,
+    self, is_job_path_segments, normalized_path_segments, parse_http_url, raw_urls_match_exact, same_http_origin,
+};
+
+pub(crate) use persistence::{
+    inspect_history_toml_table, is_history_ready_without_lock, validate_history_table_v1, validate_history_v1_toml,
+    HistoryTableInspection,
 };
 
 pub const HISTORY_FILE: &str = "history.toml";
@@ -77,75 +77,21 @@ impl History {
     }
 
     pub fn new() -> Result<Self> {
-        let data_dir = ensure_data_dir()?;
-        let file_path = data_dir.join(HISTORY_FILE);
-
-        migrate_history()?;
-
-        // Auto create history file only if absent (never overwrite existing file).
-        if create_file_if_absent(&file_path, b"")? == CreateOutcome::Created {
-            println!("Creating history file: {:?}", file_path);
-        }
-        let mut history = Self {
-            entries: vec![],
-            version: Some(CURRENT_HISTORY_VERSION),
-            file_path,
-        };
-
-        history.load_history()?;
-
-        Ok(history)
+        Self::open_default_history()
     }
 
     pub fn load_history(&mut self) -> Result<()> {
-        let content = read_regular_file_to_string(&self.file_path)
-            .with_context(|| format!("Failed to read history file {}", self.file_path.display()))?;
-        if content.trim().is_empty() {
-            self.entries = vec![];
-            self.version = Some(CURRENT_HISTORY_VERSION);
-            return Ok(());
-        }
-
-        let file_history: History = toml::from_str(&content)
-            .map_err(|err| anyhow::anyhow!(format_toml_parse_error(&self.file_path, &content, &err)))?;
-        if let Some(version) = file_history.version {
-            if version > CURRENT_HISTORY_VERSION {
-                anyhow::bail!(
-                    "Unsupported history file version {} in {} (max supported: {})",
-                    version,
-                    self.file_path.display(),
-                    CURRENT_HISTORY_VERSION
-                );
-            }
-        }
-        self.entries = file_history.entries;
-        self.version = file_history.version.or(Some(CURRENT_HISTORY_VERSION));
-        Ok(())
+        self.load_from_disk()
     }
 
+    /// Explicitly replace the full snapshot. Use the per-entry methods for concurrent updates.
+    /// This public snapshot has no run IDs, so a full save invalidates outstanding completion receipts.
     pub fn save_history(&self) -> Result<()> {
-        let _lock = FileLock::acquire(&self.file_path)?;
-        let content = toml::to_string(self).context("Failed to serialize history")?;
-        atomic_write_file(&self.file_path, content.as_bytes())
+        self.save_full_locked()
     }
 
     pub fn upsert_history(&mut self, entry: &mut HistoryEntry) -> Result<()> {
-        let prev_entries = self.entries.clone();
-        let prev_created_at = entry.created_at;
-
-        entry.created_at = Some(current_timestamp());
-        if let Some(existing_entry) = self.entries.iter_mut().find(|e| Self::matches_entry(e, entry)) {
-            *existing_entry = entry.clone();
-        } else {
-            self.entries.push(entry.clone());
-        }
-
-        if let Err(err) = self.save_history() {
-            self.entries = prev_entries;
-            entry.created_at = prev_created_at;
-            return Err(err);
-        }
-        Ok(())
+        self.upsert_entry_locked(entry, None)
     }
 
     /// get the history item by the job_url and name
@@ -189,17 +135,7 @@ impl History {
     where
         F: FnOnce(&mut HistoryEntry),
     {
-        if let Some(idx) = self.entries.iter().position(|e| Self::matches_entry(e, info)) {
-            let prev_entry = self.entries[idx].clone();
-            update_fn(&mut self.entries[idx]);
-            if let Err(err) = self.save_history() {
-                self.entries[idx] = prev_entry;
-                return Err(err);
-            }
-            Ok(())
-        } else {
-            anyhow::bail!("Entry not found");
-        }
+        self.update_field_locked(info, update_fn)
     }
 
     /// Display parameter differences and ask user how to handle previous parameters.
@@ -405,26 +341,12 @@ impl History {
     where
         T: AsRef<str>,
     {
-        let set: HashSet<&str> = existing_projects.iter().map(|p| p.as_ref()).collect();
-        let prev_entries = self.entries.clone();
-        let mut removed_names = Vec::new();
-        self.entries.retain(|entry| {
-            let url_matches = job_url_belongs_to_scope(&entry.job_url, base_url);
-            let keep = !url_matches || set.contains(entry.name.as_str());
-            if !keep {
-                removed_names.push(entry.name.clone());
-            }
-            keep
-        });
-        if !removed_names.is_empty() {
-            if let Err(err) = self.save_history() {
-                self.entries = prev_entries;
-                return Err(err);
-            }
-        }
-        Ok(removed_names)
+        self.cleanup_obsolete_projects_locked(existing_projects, base_url)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 fn urls_match_exact(a: &str, b: &str) -> bool {
     let (Some(parsed_a), Some(parsed_b)) = (parse_http_url(a), parse_http_url(b)) else {

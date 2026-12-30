@@ -3,8 +3,12 @@ mod recovery;
 use crate::config::{ensure_data_dir, validate_config_toml};
 use crate::constants::ParamType;
 use crate::i18n::macros::t;
-use crate::jenkins::history::{History, HISTORY_FILE};
+use crate::jenkins::history::{
+    inspect_history_toml_table, is_history_ready_without_lock, validate_history_table_v1, validate_history_v1_toml,
+    History, HistoryTableInspection, HISTORY_FILE,
+};
 use crate::jenkins::ParamInfo;
+use crate::persistence::lock::FileLock;
 use crate::persistence::{format_toml_parse_error, path_exists, read_regular_file_to_string};
 use anyhow::{anyhow, bail, Context, Result};
 use dirs::home_dir;
@@ -241,8 +245,10 @@ fn migrate_history_yaml_impl(yaml_path: &Path, toml_path: &Path, upgrade_to_v1: 
     let mut file_history = build_v0_history_from_yaml(yaml_path, &yaml_content)?;
     let v0_content = toml::to_string(&file_history)?;
 
-    let v1_content = plan_history_upgrade(yaml_path, &v0_content, &mut file_history)?
-        .ok_or_else(|| anyhow!("Expected v0 history upgrade for {}", yaml_path.display()))?;
+    migrate_to_v1(&mut file_history)?;
+    let v1_content = toml::to_string(&file_history).context("Failed to convert migrated history to TOML")?;
+    validate_history_v1_toml(yaml_path, &v1_content)
+        .map_err(|_| anyhow!("Migrated history for {} failed schema validation", yaml_path.display()))?;
     let target_content = if upgrade_to_v1 { v1_content } else { v0_content };
 
     commit_cross_file_migration(yaml_path, toml_path, yaml_content.as_bytes(), target_content.as_bytes())
@@ -280,9 +286,7 @@ pub(crate) fn migrate_history_location_from(old_path: &Path, history_path: &Path
     let upgraded = if content.trim().is_empty() {
         upgrade_to_v1.then(canonical_empty_v1_history_toml).transpose()?
     } else {
-        let mut json_value: JsonValue =
-            toml::from_str(&content).map_err(|err| anyhow!(format_toml_parse_error(old_path, &content, &err)))?;
-        let planned = plan_history_upgrade(old_path, &content, &mut json_value)?;
+        let planned = plan_history_upgrade_from_str(old_path, &content)?;
         if upgrade_to_v1 {
             planned
         } else {
@@ -294,17 +298,11 @@ pub(crate) fn migrate_history_location_from(old_path: &Path, history_path: &Path
     commit_cross_file_migration(old_path, history_path, content.as_bytes(), target_bytes)
 }
 
-/// Migrate history to the latest version
-pub fn migrate_history() -> Result<()> {
-    let data_dir = ensure_data_dir()?;
-    let history_path = data_dir.join(HISTORY_FILE);
-    let home_dir = home_dir().ok_or_else(|| anyhow!(t!("get-home-dir-failed")))?;
-    let yaml_path = home_dir.join(".jenkins_history.yaml");
-    let old_toml_path = home_dir.join(".jenkins_history.toml");
-
-    if !path_exists(&history_path)? {
-        let has_yaml = path_exists(&yaml_path)?;
-        let has_old_toml = path_exists(&old_toml_path)?;
+/// Core history migration/upgrade flow executed while the caller already holds the `history.toml` lock.
+pub(crate) fn migrate_history_unlocked(history_path: &Path, yaml_path: &Path, old_toml_path: &Path) -> Result<()> {
+    if !path_exists(history_path)? {
+        let has_yaml = path_exists(yaml_path)?;
+        let has_old_toml = path_exists(old_toml_path)?;
         if has_yaml && has_old_toml {
             bail!(
                 "Multiple legacy history files exist ({} and {}); refusing to overwrite",
@@ -313,21 +311,21 @@ pub fn migrate_history() -> Result<()> {
             );
         }
         if has_yaml {
-            return migrate_history_yaml_impl(&yaml_path, &history_path, true);
+            return migrate_history_yaml_impl(yaml_path, history_path, true);
         }
         if has_old_toml {
-            return migrate_history_location_from(&old_toml_path, &history_path, true);
+            return migrate_history_location_from(old_toml_path, history_path, true);
         }
         return Ok(());
     }
 
-    let content = read_regular_file_to_string(&history_path)
+    let content = read_regular_file_to_string(history_path)
         .with_context(|| format!("Failed to read history file {}", history_path.display()))?;
 
     if content.trim().is_empty() {
         // An empty current history.toml coexisting with a legacy source is ambiguous:
         // preserve all files and let the caller warn & disable history for this run.
-        if path_exists(&yaml_path)? || path_exists(&old_toml_path)? {
+        if path_exists(yaml_path)? || path_exists(old_toml_path)? {
             bail!(
                 "Empty {} coexists with legacy history file; refusing to overwrite or ignore legacy data",
                 history_path.display()
@@ -336,88 +334,70 @@ pub fn migrate_history() -> Result<()> {
         return Ok(());
     }
 
-    let mut json_value: JsonValue =
-        toml::from_str(&content).map_err(|err| anyhow!(format_toml_parse_error(&history_path, &content, &err)))?;
-    if let Some(migrated_toml) = plan_history_upgrade(&history_path, &content, &mut json_value)? {
-        commit_in_place_upgrade(&history_path, content.as_bytes(), migrated_toml.as_bytes())?;
+    if let Some(migrated_toml) = plan_history_upgrade_from_str(history_path, &content)? {
+        commit_in_place_upgrade(history_path, content.as_bytes(), migrated_toml.as_bytes())?;
     }
 
     Ok(())
 }
 
-/// Validate a parsed history document and return `Ok(Some(v1_toml))` only when a verified
-/// v0 -> v1 upgrade is required and the upgraded result deserializes cleanly as `History`.
-fn plan_history_upgrade(path: &Path, raw_content: &str, json_value: &mut JsonValue) -> Result<Option<String>> {
-    let Some(root_obj) = json_value.as_object() else {
-        bail!("Invalid history format in {}: expected TOML table", path.display());
-    };
+/// Migrate history to the latest version
+pub fn migrate_history() -> Result<()> {
+    let data_dir = ensure_data_dir()?;
+    let history_path = data_dir.join(HISTORY_FILE);
+    let home_dir = home_dir().ok_or_else(|| anyhow!(t!("get-home-dir-failed")))?;
+    let yaml_path = home_dir.join(".jenkins_history.yaml");
+    let old_toml_path = home_dir.join(".jenkins_history.toml");
 
-    let version = match root_obj.get("version") {
-        None => None,
-        Some(value) => match value.as_u64() {
-            Some(v) => Some(v),
-            None => bail!("Invalid history file version in {}", path.display()),
-        },
-    };
-
-    if let Some(v) = version {
-        if v > CURRENT_HISTORY_VERSION as u64 {
-            bail!(
-                "Unsupported history file version {} in {} (max supported: {})",
-                v,
-                path.display(),
-                CURRENT_HISTORY_VERSION
-            );
-        }
+    if is_history_ready_without_lock(&history_path, &yaml_path, &old_toml_path)? {
+        return Ok(());
     }
 
-    let Some(entries) = root_obj.get("entries").and_then(JsonValue::as_array) else {
-        bail!(
-            "Invalid history format in {}: missing or non-array entries",
-            path.display()
-        );
-    };
+    let _lock = FileLock::acquire(&history_path)?;
+    migrate_history_unlocked(&history_path, &yaml_path, &old_toml_path)
+}
 
-    let mut has_legacy_user_params = false;
-    for entry in entries {
-        let Some(entry_obj) = entry.as_object() else {
-            bail!("Invalid history entry in {}: expected table", path.display());
-        };
-        let has_params = entry_obj.contains_key("params");
-        let has_user_params = entry_obj.contains_key("user_params");
-        if has_params && has_user_params {
-            bail!(
-                "Invalid history entry in {}: cannot contain both params and user_params",
-                path.display()
-            );
-        }
-        if has_user_params {
-            has_legacy_user_params = true;
-        }
-    }
+fn plan_history_upgrade_from_str(path: &Path, raw_content: &str) -> Result<Option<String>> {
+    let table: toml::Table =
+        toml::from_str(raw_content).map_err(|err| anyhow!(format_toml_parse_error(path, raw_content, &err)))?;
+    let inspection = inspect_history_toml_table(path, &table)?;
+    plan_history_upgrade_from_table(path, raw_content, table, inspection)
+}
 
-    if version == Some(CURRENT_HISTORY_VERSION as u64) {
-        if has_legacy_user_params {
+/// Validate an already-parsed history TOML table and return `Ok(Some(v1_toml))` only when a
+/// verified v0 -> v1 upgrade is required and the upgraded result validates cleanly as v1.
+pub(crate) fn plan_history_upgrade_from_table(
+    path: &Path,
+    raw_content: &str,
+    table: toml::Table,
+    inspection: HistoryTableInspection,
+) -> Result<Option<String>> {
+    if inspection.version == Some(CURRENT_HISTORY_VERSION as u64) {
+        if inspection.has_legacy_user_params {
             bail!(
                 "Version {} history {} cannot contain legacy user_params",
                 CURRENT_HISTORY_VERSION,
                 path.display()
             );
         }
-        toml::from_str::<History>(raw_content)
-            .map_err(|err| anyhow!(format_toml_parse_error(path, raw_content, &err)))?;
+        validate_history_table_v1(path, raw_content, table, inspection)?;
         return Ok(None);
     }
 
     // Only treat an unversioned file as already-v1 when no legacy `user_params` fields exist
-    // AND it deserializes cleanly as the current `History` schema.
-    if version.is_none() && !has_legacy_user_params && toml::from_str::<History>(raw_content).is_ok() {
+    // AND it deserializes cleanly as the current v1 `HistoryFile` schema.
+    if inspection.version.is_none()
+        && !inspection.has_legacy_user_params
+        && validate_history_table_v1(path, raw_content, table.clone(), inspection).is_ok()
+    {
         return Ok(None);
     }
 
-    migrate_to_v1(json_value)?;
-    let migrated_toml = toml::to_string(json_value).context("Failed to convert migrated history to TOML")?;
-    toml::from_str::<History>(&migrated_toml)
+    let mut json_value =
+        serde_json::to_value(toml::Value::Table(table)).context("Failed to convert legacy history for upgrade")?;
+    migrate_to_v1(&mut json_value)?;
+    let migrated_toml = toml::to_string(&json_value).context("Failed to convert migrated history to TOML")?;
+    validate_history_v1_toml(path, &migrated_toml)
         .map_err(|_| anyhow!("Migrated history for {} failed schema validation", path.display()))?;
     Ok(Some(migrated_toml))
 }
