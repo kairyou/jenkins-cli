@@ -73,9 +73,35 @@ pub(crate) fn raw_urls_match_exact(a: &str, b: &str) -> bool {
     !trimmed_a.is_empty() && trimmed_a == trimmed_b
 }
 
-/// Enable debug logging when JENKINS_DEBUG is set.
+/// Strip userinfo, query parameters, and fragments from a valid HTTP(S) business URL before
+/// display. Returns a fixed placeholder if the value is not a valid hierarchical HTTP(S) URL.
+pub(crate) fn sanitize_url_for_display(raw: &str) -> String {
+    let Some(mut parsed) = parse_http_url(raw) else {
+        return "<invalid-url>".to_string();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let mut rendered = parsed.to_string();
+    let raw_without_qf = raw.trim().split(['?', '#']).next().unwrap_or("");
+    if parsed.path() == "/" && !raw_without_qf.ends_with('/') {
+        rendered.truncate(rendered.trim_end_matches('/').len());
+    }
+    rendered
+}
+
+fn parse_debug_env(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        None => false,
+    }
+}
+
+/// Enable debug logging when JENKINS_DEBUG is set to `1` or `true` (case-insensitive).
+/// Empty values, `0`, and `false` keep debug logging disabled.
 pub fn debug_enabled() -> bool {
-    std::env::var("JENKINS_DEBUG").is_ok()
+    parse_debug_env(std::env::var("JENKINS_DEBUG").ok().as_deref())
 }
 
 /// Print a debug line that won't indent subsequent output while a spinner is active.
@@ -331,5 +357,66 @@ mod timestamp_tests {
         for timestamp in [i64::MIN, i64::MAX] {
             assert_eq!(format_timestamp(timestamp, "%Y-%m-%d %H:%M:%S", TimeZone::UTC), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::{parse_debug_env, sanitize_url_for_display};
+
+    #[test]
+    fn debug_env_parser_accepts_only_truthy_values() {
+        for enabled in ["1", "true", "TRUE", " True ", " 1 "] {
+            assert!(parse_debug_env(Some(enabled)), "expected enabled for {enabled:?}");
+        }
+        for disabled in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some("off"),
+            Some("no"),
+            Some("2"),
+        ] {
+            assert!(!parse_debug_env(disabled), "expected disabled for {disabled:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_url_strips_userinfo_query_fragment_and_rejects_non_http_urls() {
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://alice:SECRET_PASS@ci.example.com:8443/jenkins/job/demo?token=SECRET_Q#SECRET_F"
+            ),
+            "https://ci.example.com:8443/jenkins/job/demo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://127.0.0.1:8080/job/plain/11/consoleText"),
+            "http://127.0.0.1:8080/job/plain/11/consoleText"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://ci.example.com/job/中文任务?secret=秘密值"),
+            "https://ci.example.com/job/%E4%B8%AD%E6%96%87%E4%BB%BB%E5%8A%A1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://alice:SECRET@[bad-host/auth?tok=SECRET"),
+            "<invalid-url>"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//alice:SECRET@ci.example.com/path"),
+            "<invalid-url>"
+        );
+        assert_eq!(
+            sanitize_url_for_display("/jenkins/queue/item/99?token=SECRET#frag"),
+            "<invalid-url>"
+        );
+        assert_eq!(sanitize_url_for_display("bearer:SECRET_TOKEN"), "<invalid-url>");
+        assert_eq!(sanitize_url_for_display("   "), "<invalid-url>");
     }
 }

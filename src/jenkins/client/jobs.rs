@@ -18,7 +18,7 @@ impl JenkinsClient {
         let tree = Self::generate_tree_param(5);
         let url = format_url(&format!("{}/api/json?tree={tree}&pretty=false", self.base_url));
         let response = self.get_with_refresh(&url).await?;
-        let json_response: JenkinsResponse = response.json().await?;
+        let json_response: JenkinsResponse = Self::read_response_json(response).await?;
         // println!("get_projects: {:?}", json_response);
         fn extract_jobs(jobs: Vec<JenkinsJob>, parent_path: Option<&str>) -> Vec<JenkinsJob> {
             let mut result = Vec::new();
@@ -67,7 +67,7 @@ impl JenkinsClient {
     pub async fn get_project(&self, job_url: &str) -> Result<JenkinsJob, Box<dyn std::error::Error>> {
         let api_url = format_url(&format!("{}/api/json", job_url));
         let response = self.get_with_refresh(&api_url).await?;
-        let project: JenkinsJob = response.json().await?;
+        let project: JenkinsJob = Self::read_response_json(response).await?;
         Ok(project)
     }
 
@@ -87,22 +87,12 @@ impl JenkinsClient {
         let url = format_url(&format!("{}/config.xml", job_url));
         // println!("get_job: {}", url);
         let response = self.get_with_refresh_raw(&url).await?;
-        let status = response.status();
-        if status.is_success() {
-            let xml_response = response.text().await?;
-            let parameters = jenkins::parse_job_parameters_from_xml(&xml_response);
-            return Ok(parameters);
-        }
-
-        if status == StatusCode::FORBIDDEN {
+        if response.status() == StatusCode::FORBIDDEN {
             return self.fetch_job_parameters_from_api(job_url).await;
         }
-
-        Err(self
-            .handle_response(Ok(response))
-            .await
-            .err()
-            .unwrap_or_else(|| anyhow!("Request failed")))
+        let response = Self::check_response_status(response)?;
+        let xml_response = Self::read_response_text(response).await?;
+        Ok(jenkins::parse_job_parameters_from_xml(&xml_response))
     }
 
     /// Fallback helper that reads parameter metadata via the Jenkins JSON API
@@ -111,7 +101,7 @@ impl JenkinsClient {
         let tree = "property[_class,parameterDefinitions[name,description,defaultParameterValue[value],choices,trim,credentialType,required,projectName,filter,_class,type]]";
         let api_url = format_url(&format!("{job_url}/api/json?tree={tree}"));
         let response = self.get_with_refresh(&api_url).await?;
-        let json_response: serde_json::Value = response.json().await?;
+        let json_response: serde_json::Value = Self::read_response_json(response).await?;
         // println!("json_response: {:?}", json_response);
         let parameters = jenkins::parse_job_parameters_from_json(&json_response);
         Ok(parameters)
@@ -156,10 +146,11 @@ impl JenkinsClient {
             .headers()
             .get("Location")
             .ok_or_else(|| anyhow!("Missing Location header"))?
-            .to_str()?
+            .to_str()
+            .map_err(|_| anyhow!("Invalid Location header encoding"))?
             .to_string();
         let queue_id = extract_queue_item_id(&queue_location, Some(&self.base_url))
-            .ok_or_else(|| anyhow!("Invalid queue Location header: {}", queue_location))?;
+            .ok_or_else(|| anyhow!("Invalid queue Location header"))?;
         self.set_active_target(Some(ActiveTarget::Queue(queue_id)));
         Ok(queue_location)
     }

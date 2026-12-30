@@ -3,8 +3,7 @@ use reqwest::StatusCode;
 use std::sync::{Mutex, MutexGuard};
 
 use super::{BuildStatus, JenkinsClient};
-use crate::i18n::macros::t;
-use crate::utils::format_url;
+use crate::utils::{debug_enabled, debug_line, format_url};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -99,6 +98,16 @@ impl JenkinsClient {
         }
     }
 
+    fn log_target_http_failure(action: &str, response: &reqwest::Response) {
+        if debug_enabled() {
+            debug_line(&format!(
+                "[debug] target: {} failed (HTTP {})",
+                action,
+                response.status()
+            ));
+        }
+    }
+
     async fn inspect_build_url(&self, build_url: &str) -> Result<TargetState, TargetInspectError> {
         let api_url = format_url(&format!("{build_url}/api/json"));
         let response = self
@@ -107,12 +116,14 @@ impl JenkinsClient {
             .map_err(|_| TargetInspectError::Transient)?;
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                let _ = self.handle_response(Ok(response)).await;
+                Self::log_target_http_failure("inspect build", &response);
                 Err(TargetInspectError::PermissionDenied)
             }
             status if !status.is_success() => Err(TargetInspectError::Transient),
             _ => {
-                let info: serde_json::Value = response.json().await.map_err(|_| TargetInspectError::Transient)?;
+                let info: serde_json::Value = Self::read_response_json(response)
+                    .await
+                    .map_err(|_| TargetInspectError::Transient)?;
                 Self::parse_build_target_state(&info)
             }
         }
@@ -138,13 +149,13 @@ impl JenkinsClient {
         };
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                let _ = self.handle_response(Ok(response)).await;
+                Self::log_target_http_failure("lookup build by queueId", &response);
                 return Err(TargetInspectError::PermissionDenied);
             }
             status if !status.is_success() => return Ok(TargetState::Unknown),
             _ => {}
         }
-        let job_info: serde_json::Value = match response.json().await {
+        let job_info: serde_json::Value = match Self::read_response_json(response).await {
             Ok(info) => info,
             Err(_) => return Ok(TargetState::Unknown),
         };
@@ -180,14 +191,15 @@ impl JenkinsClient {
                     .map_err(|_| TargetInspectError::Transient)?;
                 match response.status() {
                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                        let _ = self.handle_response(Ok(response)).await;
+                        Self::log_target_http_failure("inspect queue item", &response);
                         Err(TargetInspectError::PermissionDenied)
                     }
                     StatusCode::NOT_FOUND => self.find_build_by_queue_id(queue_id, target).await,
                     status if !status.is_success() => Err(TargetInspectError::Transient),
                     _ => {
-                        let queue_item: serde_json::Value =
-                            response.json().await.map_err(|_| TargetInspectError::Transient)?;
+                        let queue_item: serde_json::Value = Self::read_response_json(response)
+                            .await
+                            .map_err(|_| TargetInspectError::Transient)?;
                         if let Some(executable) = queue_item["executable"].as_object() {
                             if let Some(build_url) = self.build_url_from_queue_executable(executable) {
                                 *target = Some(ActiveTarget::Build(build_url.clone()));
@@ -220,12 +232,12 @@ impl JenkinsClient {
                 status if is_queue_cancel && (status.is_success() || status.is_redirection()) => StopAttempt::Uncertain,
                 status if !is_queue_cancel && status.is_success() => StopAttempt::Accepted,
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                    let _ = self.handle_response(Ok(response)).await;
+                    Self::log_target_http_failure("stop target", &response);
                     StopAttempt::PermissionDenied
                 }
                 status if status == StatusCode::NOT_FOUND || status.is_server_error() => StopAttempt::Uncertain,
                 _ => {
-                    let _ = self.handle_response(Ok(response)).await;
+                    Self::log_target_http_failure("stop target", &response);
                     StopAttempt::Failed
                 }
             },
@@ -300,7 +312,7 @@ impl JenkinsClient {
             job_url
         ));
         let response = self.get_with_refresh(&job_api_url).await?;
-        let job_info: serde_json::Value = response.json().await?;
+        let job_info: serde_json::Value = Self::read_response_json(response).await?;
 
         let last_build_num = job_info["lastBuild"]["number"].as_u64().map(|n| n as u32);
         let last_completed_num = job_info["lastCompletedBuild"]["number"].as_u64().map(|n| n as u32);
@@ -320,7 +332,7 @@ impl JenkinsClient {
 
         let api_url = format_url(&format!("{}/lastBuild/api/json", job_url));
         let response = self.get_with_refresh(&api_url).await?;
-        let build_info: serde_json::Value = response.json().await?;
+        let build_info: serde_json::Value = Self::read_response_json(response).await?;
         let is_building = build_info["building"].as_bool().unwrap_or(false);
         let build_number = build_info["number"].as_u64().map(|n| n as u32);
         if !is_building && !in_queue {
@@ -374,12 +386,7 @@ impl JenkinsClient {
             Some(number) => format_url(&format!("{}/{}/stop", job_url, number)),
             None => format_url(&format!("{}/lastBuild/stop", job_url)),
         };
-        match self.post_with_crumb_retry(&api_url, None).await {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                println!("{}", t!("cancel-build-error", "error" => e.to_string()));
-                Err(e)
-            }
-        }
+        self.post_with_crumb_retry(&api_url, None).await?;
+        Ok(())
     }
 }

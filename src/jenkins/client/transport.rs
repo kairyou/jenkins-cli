@@ -1,5 +1,4 @@
 use anyhow::{anyhow, Result};
-use colored::*;
 use regex::Regex;
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE},
@@ -13,6 +12,61 @@ use super::JenkinsClient;
 use crate::utils::format_url;
 
 impl JenkinsClient {
+    fn io_error_kind(error: &(dyn std::error::Error + 'static)) -> Option<std::io::ErrorKind> {
+        let mut source = error.source();
+        while let Some(err) = source {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                return Some(io_err.kind());
+            }
+            source = err.source();
+        }
+        None
+    }
+
+    pub(super) fn sanitize_reqwest_error(error: &reqwest::Error) -> anyhow::Error {
+        let category = if error.is_timeout() {
+            "Request timed out"
+        } else if error.is_connect() {
+            "Connection error"
+        } else if error.is_redirect() {
+            "Redirect error"
+        } else if error.is_decode() {
+            "Failed to decode response"
+        } else if error.is_body() {
+            "Failed to read response body"
+        } else if error.is_builder() {
+            "Invalid HTTP request"
+        } else if error.is_status() {
+            "HTTP error status"
+        } else if error.is_request() {
+            "Request error"
+        } else {
+            "HTTP client error"
+        };
+
+        let mut details = Vec::new();
+        if let Some(status) = error.status() {
+            details.push(format!("HTTP {status}"));
+        }
+        if let Some(kind) = Self::io_error_kind(error) {
+            details.push(format!("{kind:?}"));
+        }
+
+        if details.is_empty() {
+            anyhow!("{category}")
+        } else {
+            anyhow!("{category} ({})", details.join(", "))
+        }
+    }
+
+    pub(super) async fn read_response_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+        response.json().await.map_err(|err| Self::sanitize_reqwest_error(&err))
+    }
+
+    pub(super) async fn read_response_text(response: reqwest::Response) -> Result<String> {
+        response.text().await.map_err(|err| Self::sanitize_reqwest_error(&err))
+    }
+
     /// Builds the headers for the request.
     ///
     /// # Arguments
@@ -31,106 +85,51 @@ impl JenkinsClient {
             if let Some(authorization) = self.authorization.as_ref() {
                 headers.insert(
                     AUTHORIZATION,
-                    HeaderValue::from_str(authorization).map_err(|e| anyhow!(e.to_string()))?,
+                    HeaderValue::from_str(authorization).map_err(|_| anyhow!("Invalid Authorization header value"))?,
                 );
             }
         }
         if let Some(cookie) = self.cookie_store.header_value() {
             headers.insert(
                 COOKIE,
-                HeaderValue::from_str(&cookie).map_err(|e| anyhow!(e.to_string()))?,
+                HeaderValue::from_str(&cookie).map_err(|_| anyhow!("Invalid Cookie header value"))?,
             );
         }
         if let Some(extra) = extra_headers {
             for (key, value) in extra {
-                headers.insert(
-                    key.parse::<HeaderName>().map_err(|e| anyhow!(e.to_string()))?,
-                    HeaderValue::from_str(&value).map_err(|e| anyhow!(e.to_string()))?,
-                );
+                let header_name = key
+                    .parse::<HeaderName>()
+                    .map_err(|_| anyhow!("Invalid HTTP header name"))?;
+                let header_value = HeaderValue::from_str(&value).map_err(|_| anyhow!("Invalid HTTP header value"))?;
+                headers.insert(header_name, header_value);
             }
         }
         Ok(headers)
     }
 
-    async fn send_request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
-        let response = builder.send().await?;
+    async fn send_request(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response, anyhow::Error> {
+        let response = builder.send().await.map_err(|err| Self::sanitize_reqwest_error(&err))?;
         self.cookie_store
             .update_from_response_async(&response, &self.base_url)
             .await;
         Ok(response)
     }
 
-    /// Handles the response from the Jenkins server.
-    ///
-    /// # Arguments
-    ///
-    /// * `result` - The result of the response from the server.
-    ///
-    /// # Returns
-    ///
-    /// A `Result` indicating success or an `anyhow::Error` if the response is not successful.
-    pub(super) async fn handle_response(
-        &self,
-        result: Result<reqwest::Response, reqwest::Error>,
-    ) -> Result<reqwest::Response> {
-        match result {
-            Ok(response) => {
-                let status = response.status();
-                if !status.is_success() {
-                    let url = response.url().to_string();
-                    let error_message = match status {
-                        reqwest::StatusCode::UNAUTHORIZED => "Unauthorized (401): Please check your credentials.",
-                        reqwest::StatusCode::FORBIDDEN => "Forbidden (403): You may not have sufficient permissions.",
-                        reqwest::StatusCode::NOT_FOUND => "Not Found (404): The requested resource does not exist.",
-                        _ => "Request failed",
-                    };
-
-                    let response_body = response.text().await.unwrap_or_default();
-                    let response_body = response_body.trim();
-                    eprintln!("Error: {} (HTTP {})", error_message.red(), status);
-                    eprintln!("URL: {}", url);
-                    if !response_body.is_empty() {
-                        const MAX_ERROR_BODY_LENGTH: usize = 1000;
-                        let body = if response_body.len() > MAX_ERROR_BODY_LENGTH {
-                            format!(
-                                "{}...",
-                                response_body.chars().take(MAX_ERROR_BODY_LENGTH).collect::<String>()
-                            )
-                        } else {
-                            response_body.to_string()
-                        };
-                        eprintln!("Response: {}", body);
-                    }
-
-                    return Err(anyhow::anyhow!("{} Status code: {}", error_message, status));
-                }
-                Ok(response)
-            }
-            Err(e) => {
-                let base_msg = format!("{:?}", e).replace("reqwest::Error ", "");
-                let error_msg = if let Some(source) = std::error::Error::source(&e) {
-                    let source_msg = source
-                        .source()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| source.to_string());
-                    base_msg.replace(&format!("{:?}", source), &source_msg)
-                } else {
-                    base_msg
-                };
-
-                // eprintln!("Error {:?}", e);
-                if e.is_connect() {
-                    eprintln!("Connection error: {}", error_msg);
-                } else if e.is_timeout() {
-                    eprintln!("Request timed out: {}", error_msg);
-                } else if e.is_request() {
-                    eprintln!("Request error: {}", error_msg);
-                } else {
-                    eprintln!("Other error: {}", error_msg);
-                }
-                Err(anyhow::anyhow!(e))
-            }
+    /// Validate an HTTP response status and return a sanitized error containing only safe metadata
+    /// (error classification and HTTP status). Never prints directly to stderr or embeds URLs or
+    /// response bodies so callers report errors once without leaking secrets.
+    pub(super) fn check_response_status(response: reqwest::Response) -> Result<reqwest::Response> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
         }
+        let error_message = match status {
+            StatusCode::UNAUTHORIZED => "Unauthorized: Please check your credentials.",
+            StatusCode::FORBIDDEN => "Forbidden: You may not have sufficient permissions.",
+            StatusCode::NOT_FOUND => "Not Found: The requested resource does not exist.",
+            _ => "Request failed",
+        };
+        Err(anyhow!("{error_message} (HTTP {status})"))
     }
 
     // HTTP helpers (crumb + refresh-aware GET/POST).
@@ -138,14 +137,14 @@ impl JenkinsClient {
     async fn try_get_crumb(&self) -> Result<Option<(String, String)>, anyhow::Error> {
         let url = format_url(&format!("{}/crumbIssuer/api/json", self.base_url));
         let headers = self.build_headers(true, None)?;
-        let response = self
-            .send_request(self.client.get(&url).headers(headers))
-            .await
-            .map_err(|e| anyhow!(e))?;
+        let response = self.send_request(self.client.get(&url).headers(headers)).await?;
         if !response.status().is_success() {
+            if crate::utils::debug_enabled() {
+                crate::utils::debug_line(&format!("[debug] crumb: unavailable (HTTP {})", response.status()));
+            }
             return Ok(None);
         }
-        let payload: serde_json::Value = response.json().await?;
+        let payload: serde_json::Value = Self::read_response_json(response).await?;
         let field = payload["crumbRequestField"].as_str();
         let crumb = payload["crumb"].as_str();
         match (field, crumb) {
@@ -182,10 +181,7 @@ impl JenkinsClient {
         } else {
             builder
         };
-        match self.send_request(builder).await {
-            Ok(response) => Ok(response),
-            Err(error) => self.handle_response(Err(error)).await,
-        }
+        self.send_request(builder).await
     }
 
     async fn post_after_cookie_refresh(
@@ -269,7 +265,7 @@ impl JenkinsClient {
         form: Option<&HashMap<String, String>>,
     ) -> Result<reqwest::Response, anyhow::Error> {
         let response = self.post_with_crumb_retry_no_redirect_raw(url, form).await?;
-        self.handle_response(Ok(response)).await
+        Self::check_response_status(response)
     }
 
     pub(super) async fn post_with_crumb_retry_raw(
@@ -286,16 +282,15 @@ impl JenkinsClient {
         form: Option<&HashMap<String, String>>,
     ) -> Result<reqwest::Response, anyhow::Error> {
         let response = self.post_with_crumb_retry_raw(url, form).await?;
-        self.handle_response(Ok(response)).await
+        Self::check_response_status(response)
     }
 
     async fn send_get_once(&self, url: &str) -> Result<reqwest::Response, anyhow::Error> {
         let headers = self.build_headers(true, None)?;
-        let response = self.send_request(self.client.get(url).headers(headers)).await?;
-        Ok(response)
+        self.send_request(self.client.get(url).headers(headers)).await
     }
 
-    // GET once (optionally refresh cookie on 401/403), without handle_response.
+    // GET once (optionally refresh cookie on 401/403), without status error check.
     pub(super) async fn get_with_refresh_raw(&self, url: &str) -> Result<reqwest::Response, anyhow::Error> {
         self.ensure_cookie_refresh_once().await?;
         let response = self.send_get_once(url).await?;
@@ -307,35 +302,34 @@ impl JenkinsClient {
         Ok(response)
     }
 
-    // GET with refresh + standard error handling.
+    // GET with refresh + standard status error handling.
     pub(super) async fn get_with_refresh(&self, url: &str) -> Result<reqwest::Response, anyhow::Error> {
         let response = self.get_with_refresh_raw(url).await?;
-        self.handle_response(Ok(response)).await
+        Self::check_response_status(response)
     }
 
     // Cookie refresh helpers.
     // Best-effort refresh once per client to avoid stale cookies before first API call.
     async fn ensure_cookie_refresh_once(&self) -> Result<(), anyhow::Error> {
-        if self.cookie_refresh.is_none() {
-            return Ok(());
-        }
-        if crate::utils::debug_enabled() {
-            crate::utils::debug_line(&format!(
-                "[debug] cookie_refresh: attempting (already_attempted={}, has_cookie={})",
-                self.cookie_refresh_attempted.load(Ordering::SeqCst),
-                self.cookie_store.header_value().is_some()
-            ));
-        }
-        if self.cookie_refresh_attempted.swap(true, Ordering::SeqCst) {
+        if self.cookie_refresh.is_none() || self.cookie_refresh_attempted.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         let has_cookie = self.cookie_store.header_value().is_some();
+        if crate::utils::debug_enabled() {
+            crate::utils::debug_line(&format!(
+                "[debug] cookie_refresh: attempting initial refresh (has_cookie={has_cookie})"
+            ));
+        }
         if let Err(e) = self.refresh_cookie().await {
-            if crate::utils::debug_enabled() {
-                crate::utils::debug_line(&format!("[debug] cookie_refresh: failed: {}", e));
-            }
             if !has_cookie {
                 return Err(e);
+            }
+            // Only log in debug when the initial refresh failure is suppressed and not returned.
+            if crate::utils::debug_enabled() {
+                crate::utils::debug_line(&format!(
+                    "[debug] cookie_refresh: initial refresh failed (continuing with existing cookie): {}",
+                    e
+                ));
             }
         }
         Ok(())
@@ -369,34 +363,39 @@ impl JenkinsClient {
         }
 
         let extra_headers = self.resolve_params(&config.request.headers)?;
+        let extra_header_count = extra_headers.len();
         let mut headers = self.build_headers(false, Some(extra_headers))?;
         let resolved_url = self.resolve_template(&config.url)?;
         if crate::utils::debug_enabled() {
-            let mut debug_url = resolved_url.clone();
-            if let Ok(mut parsed) = reqwest::Url::parse(&resolved_url) {
-                for (key, value) in &query {
-                    parsed.query_pairs_mut().append_pair(key, value);
-                }
-                debug_url = parsed.to_string();
-            }
-            crate::utils::debug_line(&format!("[debug] cookie_refresh: {} {}", method, debug_url));
-            if let Some(value) = headers.get(COOKIE).and_then(|v| v.to_str().ok()) {
-                crate::utils::debug_line(&format!("[debug] cookie_refresh: request_header_cookie={}", value));
-            }
-            if !query.is_empty() || !form.is_empty() || has_json_body {
-                crate::utils::debug_line(&format!(
-                    "[debug] cookie_refresh: params query={:?} form={:?} json={:?}",
-                    query, form, json
-                ));
-            }
+            let cookie_count = headers
+                .get(COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(|raw| crate::jenkins::cookie::CookieStore::parse_cookie_map(raw).len())
+                .unwrap_or(0);
+            let json_kind = match &json {
+                JsonValue::Null => "none",
+                JsonValue::Bool(_) => "bool",
+                JsonValue::Number(_) => "number",
+                JsonValue::String(_) => "string",
+                JsonValue::Array(_) => "array",
+                JsonValue::Object(_) => "object",
+            };
+            crate::utils::debug_line(&format!(
+                "[debug] cookie_refresh: sending request (cookies={}, headers={}, query_params={}, form_fields={}, json={})",
+                cookie_count,
+                extra_header_count,
+                query.len(),
+                form.len(),
+                json_kind,
+            ));
         }
         if has_json_body && !headers.contains_key(CONTENT_TYPE) {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
-        let mut request = self
-            .client
-            .request(method.parse::<reqwest::Method>()?, &resolved_url)
-            .headers(headers);
+        let http_method = method
+            .parse::<reqwest::Method>()
+            .map_err(|_| anyhow!("Invalid HTTP method in cookie_refresh"))?;
+        let mut request = self.client.request(http_method, &resolved_url).headers(headers);
         if !query.is_empty() {
             request = request.query(&query);
         }
@@ -406,7 +405,7 @@ impl JenkinsClient {
             request = request.form(&form);
         }
 
-        let response = self.handle_response(self.send_request(request).await).await?;
+        let response = Self::check_response_status(self.send_request(request).await?)?;
         // Apply extracted cookies; if empty, rely on Set-Cookie headers instead.
         if !config.cookie_updates.is_empty() {
             let updates = self.extract_cookie_updates(response, &config.cookie_updates).await?;
@@ -422,12 +421,14 @@ impl JenkinsClient {
         while let Some(start) = rest.find("${cookie.") {
             output.push_str(&rest[..start]);
             let after = &rest[start + 9..];
-            let end = after.find('}').ok_or_else(|| anyhow!("Invalid template: {}", input))?;
+            let end = after
+                .find('}')
+                .ok_or_else(|| anyhow!("Invalid cookie_refresh template syntax"))?;
             let key = &after[..end];
             let value = self
                 .cookie_store
                 .get_value(key)
-                .ok_or_else(|| anyhow!("Missing cookie value: {}", key))?;
+                .ok_or_else(|| anyhow!("Missing cookie value required by cookie_refresh template"))?;
             output.push_str(&value);
             rest = &after[end + 1..];
         }
@@ -471,21 +472,26 @@ impl JenkinsClient {
         specs: &HashMap<String, String>,
     ) -> Result<Vec<(String, String)>> {
         let headers = response.headers().clone();
-        let body = response.text().await.unwrap_or_default();
+        let needs_body = specs
+            .values()
+            .any(|spec| matches!(spec.split_once(':'), Some(("body.json" | "body.regex", _))));
+        let body = if needs_body {
+            Self::read_response_text(response).await?
+        } else {
+            String::new()
+        };
         let mut json: Option<serde_json::Value> = None;
 
         let mut updates = Vec::new();
         for (cookie_name, spec) in specs {
             let token = Self::extract_token_value(&headers, &body, &mut json, spec)?;
-            if crate::utils::debug_enabled() {
-                eprintln!(
-                    "[debug] cookie_refresh: extracted {} (len={}) from {}",
-                    cookie_name,
-                    token.len(),
-                    spec
-                );
-            }
             updates.push((cookie_name.to_string(), token));
+        }
+        if crate::utils::debug_enabled() {
+            crate::utils::debug_line(&format!(
+                "[debug] cookie_refresh: extracted {} cookie update(s)",
+                updates.len()
+            ));
         }
         Ok(updates)
     }
@@ -499,51 +505,33 @@ impl JenkinsClient {
     ) -> Result<String> {
         let (kind, value) = spec
             .split_once(':')
-            .ok_or_else(|| anyhow!("Invalid cookie_updates spec: {}", spec))?;
+            .ok_or_else(|| anyhow!("Invalid cookie_updates spec"))?;
         match kind {
             "body.json" => {
                 if json.is_none() {
-                    *json = Some(serde_json::from_str(body).map_err(|e| {
-                        anyhow!("Response is not valid JSON: {}. Body: {}", e, Self::truncate_body(body))
-                    })?);
+                    *json = Some(serde_json::from_str(body).map_err(|_| anyhow!("Response is not valid JSON"))?);
                 }
                 let payload = json.as_ref().unwrap();
                 let token_path = value;
                 if let Some(token) = Self::get_json_path(payload, token_path).and_then(|value| value.as_str()) {
                     return Ok(token.to_string());
                 }
-                Err(anyhow!(
-                    "Missing token at path: {}. Body: {}",
-                    token_path,
-                    Self::truncate_body(body)
-                ))
+                Err(anyhow!("Missing token in JSON response"))
             }
             "header" => headers
                 .get(value)
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.to_string())
-                .ok_or_else(|| anyhow!("Missing token header: {}", value)),
+                .ok_or_else(|| anyhow!("Missing token response header")),
             "body.regex" => {
-                let re = Regex::new(value)?;
+                let re = Regex::new(value).map_err(|_| anyhow!("Invalid regex in cookie_updates spec"))?;
                 let caps = re.captures(body).ok_or_else(|| anyhow!("Token regex not matched"))?;
                 caps.get(1)
                     .map(|m| m.as_str().to_string())
                     .ok_or_else(|| anyhow!("Token regex missing capture group"))
             }
-            _ => Err(anyhow!("Unsupported cookie_updates spec: {}", spec)),
+            _ => Err(anyhow!("Unsupported cookie_updates spec kind")),
         }
-    }
-
-    pub(super) fn truncate_body(body: &str) -> String {
-        const MAX_BODY_BYTES: usize = 1200;
-        if body.len() <= MAX_BODY_BYTES {
-            return body.to_string();
-        }
-        let mut end = MAX_BODY_BYTES;
-        while end > 0 && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...[truncated]", &body[..end])
     }
 
     fn get_json_path<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
