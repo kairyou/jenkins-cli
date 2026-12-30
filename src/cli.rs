@@ -79,7 +79,7 @@ pub async fn run() {
         match config::initialize_config_with_target(&matches).await {
             Ok(result) => result,
             Err(e) => {
-                eprintln!("Failed to initialize configuration: {}", e);
+                eprintln!("Failed to initialize configuration: {:#}", e);
                 std::process::exit(1);
             }
         };

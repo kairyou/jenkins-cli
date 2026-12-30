@@ -70,6 +70,44 @@ pub(crate) fn read_regular_file_to_string(path: &Path) -> Result<String> {
     fs::read_to_string(&real_path).with_context(|| format!("Failed to read file {}", real_path.display()))
 }
 
+fn classify_toml_error_kind(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("invalid type") || lower.contains("invalid value") {
+        "invalid field type or value"
+    } else if lower.contains("missing field") {
+        "missing required field"
+    } else if lower.contains("duplicate key") {
+        "duplicate key"
+    } else if lower.contains("unknown variant") || lower.contains("unknown field") {
+        "unsupported field or value"
+    } else {
+        "invalid TOML syntax"
+    }
+}
+
+/// Format a `toml::de::Error` with file path, sanitized error category, and 1-based line number
+/// computed against the original untrimmed content (never echoing raw values or source snippets).
+pub(crate) fn format_toml_parse_error(path: &Path, original_content: &str, err: &toml::de::Error) -> String {
+    let line_suffix = err
+        .span()
+        .map(|span| {
+            let offset = span.start.min(original_content.len());
+            let mut end = offset;
+            while end > 0 && !original_content.is_char_boundary(end) {
+                end -= 1;
+            }
+            let line = original_content[..end].bytes().filter(|&b| b == b'\n').count() + 1;
+            format!(" (line {line})")
+        })
+        .unwrap_or_default();
+    format!(
+        "Failed to parse {}: {}{}",
+        path.display(),
+        classify_toml_error_kind(err.message()),
+        line_suffix
+    )
+}
+
 /// Atomically create a new sensitive file only if no entry exists at `path` (non-overwriting).
 /// Uses a same-directory `0600` temp file, flushes & fsyncs before `persist_noclobber`.
 pub(crate) fn create_file_if_absent(path: &Path, content: &[u8]) -> Result<CreateOutcome> {

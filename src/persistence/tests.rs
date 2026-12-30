@@ -97,6 +97,44 @@ fn rejects_directory_and_readonly_target_preserving_original_contents() {
     }
 }
 
+#[test]
+fn format_toml_parse_error_omits_raw_secret_lines_and_preserves_original_line_numbers() {
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Sample {
+        timeout: u64,
+    }
+
+    // Syntax error with secrets nearby must not echo secrets.
+    let syntax_content = "\n\ntoken = \"super-secret-token-value\"\nbad = [\n";
+    let syntax_err = toml::from_str::<toml::Value>(syntax_content).unwrap_err();
+    let formatted_syntax = format_toml_parse_error(Path::new("/tmp/.jenkins.toml"), syntax_content, &syntax_err);
+    assert!(formatted_syntax.contains("/tmp/.jenkins.toml"));
+    assert!(
+        formatted_syntax.contains("(line 4)"),
+        "expected original line 4, got: {formatted_syntax}"
+    );
+    assert!(!formatted_syntax.contains("super-secret-token-value"));
+
+    // Type error must not leak offending string value even though `err.message()` includes it,
+    // and line number must reflect leading blank lines (not trimmed content).
+    let type_content = "\n\n\ntimeout = \"NOT_A_REAL_VALUE\"\n";
+    let type_err = toml::from_str::<Sample>(type_content).unwrap_err();
+    let formatted_type = format_toml_parse_error(Path::new("/tmp/.jenkins.toml"), type_content, &type_err);
+    assert!(
+        formatted_type.contains("invalid field type or value"),
+        "{formatted_type}"
+    );
+    assert!(
+        formatted_type.contains("(line 4)"),
+        "expected original line 4, got: {formatted_type}"
+    );
+    assert!(
+        !formatted_type.contains("NOT_A_REAL_VALUE"),
+        "error leaked raw value: {formatted_type}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_permissions_0700_dir_0600_new_file_and_preserve_existing_mode() {
