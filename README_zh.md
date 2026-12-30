@@ -103,6 +103,8 @@ jenkins -U http://jenkins.example.com:8081/job/My-Job/ --preset your-preset-name
 
 多个终端并发构建时，`history.toml` 与 `presets.toml` 的写入分别通过 `~/.jenkins-cli/.history.toml.lock` 和 `~/.jenkins-cli/.presets.toml.lock` 私有锁文件协调（保留在数据目录内，关闭 `enable_history` 时不会创建 `.history.toml.lock`）。`history.toml` 为每次构建记录独立 `run_id`，避免交错构建互相覆盖参数或误写 `completed_at`；交互式编辑预设时若检测到并发修改或删除，会保留草稿并提示换名另存、确认后覆盖最新、仅本次构建不保存或取消。
 
+当需要把更新后的 Cookie 写回 `~/.jenkins.toml` 时，CLI 会通过配置文件旁的私有 `.jenkins.toml.lock` 协调写入（仅在触发 Cookie 回写时创建，普通读取不会创建）。不同服务或不同 Cookie 键的并发更新会合并保留，同一键按写入顺序生效。
+
 ## 配置
 
 在`$HOME`目录下创建一个名为`.jenkins.toml`的文件，内容如下：

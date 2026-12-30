@@ -104,6 +104,8 @@ If a backup differs from the source, migration stops. Compare the files and move
 
 Concurrent CLI runs coordinate writes to `history.toml` and `presets.toml` via private `.history.toml.lock` and `.presets.toml.lock` files in `~/.jenkins-cli/` (kept alongside the data files; `.history.toml.lock` is not created when `enable_history = false`). `history.toml` tracks a per-build `run_id` so overlapping builds do not overwrite each other's parameters or `completed_at`, and interactive preset edits detect concurrent modifications or deletions and prompt to save under a new name, overwrite after confirmation, build once without saving, or cancel.
 
+When persisting updated cookies back to `~/.jenkins.toml`, the CLI coordinates writes via a private `.jenkins.toml.lock` file beside the config (only created when cookie write-back runs, not on normal reads). Concurrent updates across different services or cookie keys are merged, while updates to the same key follow write order.
+
 ## Configuration
 
 Create a file named `.jenkins.toml` in your home directory with the following content:
