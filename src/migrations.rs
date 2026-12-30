@@ -15,7 +15,19 @@ use serde_json::Value as JsonValue;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table};
+
 pub const CURRENT_HISTORY_VERSION: u32 = 1; // latest version
+
+const NULLABLE_LEGACY_CONFIG_FIELDS: &[&str] = &[
+    "user",
+    "token",
+    "cookie",
+    "includes",
+    "excludes",
+    "enable_history",
+    "cookie_refresh",
+];
 
 fn parse_legacy_yaml<T: serde::de::DeserializeOwned>(path: &Path, content: &str) -> Result<T> {
     // Match serde_yaml's scalar and merge-key handling for existing files.
@@ -29,6 +41,77 @@ fn parse_legacy_yaml<T: serde::de::DeserializeOwned>(path: &Path, content: &str)
             path.display()
         )
     })
+}
+
+fn toml_basic_string_value(s: &str) -> Result<toml_edit::Value> {
+    // Reuse serde_json's double-quoted string escaping and additionally escape raw U+007F (DEL),
+    // which TOML basic strings forbid unescaped.
+    let encoded = serde_json::to_string(s)
+        .map_err(|_| anyhow!("Failed to encode TOML string value"))?
+        .replace('\u{007F}', "\\u007F");
+    encoded
+        .parse::<toml_edit::Value>()
+        .map_err(|_| anyhow!("Failed to construct TOML string value"))
+}
+
+fn render_legacy_config_yaml_to_toml(yaml_path: &Path, yml_content: &str) -> Result<String> {
+    let configs: Vec<IndexMap<String, JsonValue>> = parse_legacy_yaml(yaml_path, yml_content)?;
+
+    let mut doc = DocumentMut::new();
+    let mut config_table = Table::new();
+    config_table.decor_mut().set_suffix("\n# locale = \"en-US\"");
+    doc.insert("config", Item::Table(config_table));
+
+    if !configs.is_empty() {
+        let mut jenkins_tables = ArrayOfTables::new();
+        for config in configs {
+            let mut table = Table::new();
+            table.decor_mut().set_prefix("\n");
+            // IndexMap retains the original YAML field order.
+            for (key, value) in config {
+                match value {
+                    JsonValue::String(s) => {
+                        table.insert(&key, Item::Value(toml_basic_string_value(&s)?));
+                    }
+                    JsonValue::Bool(b) => {
+                        table.insert(&key, toml_edit::value(b));
+                    }
+                    JsonValue::Array(seq) => {
+                        let mut arr = Array::new();
+                        for (i, item) in seq.into_iter().enumerate() {
+                            let Some(s) = item.as_str() else {
+                                bail!(
+                                    "Unsupported non-string array element in legacy config {}",
+                                    yaml_path.display()
+                                );
+                            };
+                            let mut val = toml_basic_string_value(s)?;
+                            if i > 0 {
+                                val.decor_mut().set_prefix(" ");
+                            }
+                            arr.push_formatted(val);
+                        }
+                        table.insert(&key, toml_edit::value(arr));
+                    }
+                    JsonValue::Null => {
+                        if !NULLABLE_LEGACY_CONFIG_FIELDS.contains(&key.as_str()) {
+                            bail!("Unsupported null value in legacy config {}", yaml_path.display());
+                        }
+                    }
+                    _ => {
+                        bail!("Unsupported field value in legacy config {}", yaml_path.display());
+                    }
+                }
+            }
+            jenkins_tables.push(table);
+        }
+        doc.insert("jenkins", Item::ArrayOfTables(jenkins_tables));
+    }
+
+    let toml_content = doc.to_string();
+    // Validate generated TOML against the real `ConfigFile` schema before writing any files.
+    validate_config_toml(yaml_path, &toml_content)?;
+    Ok(toml_content)
 }
 
 /// Migrate config from yaml to toml
@@ -50,48 +133,7 @@ pub fn migrate_config_yaml_to_toml(config_path: &PathBuf) -> Result<()> {
     }
 
     let yml_content = read_regular_file_to_string(&yaml_path)?;
-    let configs: Vec<IndexMap<String, JsonValue>> = parse_legacy_yaml(&yaml_path, &yml_content)?;
-
-    let mut toml_content = String::from("[config]\n# locale = \"en-US\"\n\n");
-    for config in configs {
-        toml_content.push_str("[[jenkins]]\n");
-        // IndexMap retains the original YAML field order.
-        for (key, value) in config {
-            match value {
-                JsonValue::String(s) => {
-                    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"");
-                    toml_content.push_str(&format!("{} = \"{}\"\n", key, escaped));
-                }
-                JsonValue::Bool(b) => {
-                    toml_content.push_str(&format!("{} = {}\n", key, b));
-                }
-                JsonValue::Array(seq) => {
-                    toml_content.push_str(&format!("{} = [", key));
-                    for (i, item) in seq.iter().enumerate() {
-                        if i > 0 {
-                            toml_content.push_str(", ");
-                        }
-                        let Some(s) = item.as_str() else {
-                            bail!(
-                                "Unsupported non-string array element in legacy config {}",
-                                yaml_path.display()
-                            );
-                        };
-                        let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"");
-                        toml_content.push_str(&format!("\"{}\"", escaped));
-                    }
-                    toml_content.push_str("]\n");
-                }
-                _ => {
-                    bail!("Unsupported field value in legacy config {}", yaml_path.display());
-                }
-            }
-        }
-        toml_content.push('\n');
-    }
-
-    // Validate generated TOML against the real `ConfigFile` schema before writing any files.
-    validate_config_toml(&yaml_path, &toml_content)?;
+    let toml_content = render_legacy_config_yaml_to_toml(&yaml_path, &yml_content)?;
 
     // Write backup without overwriting any existing `.yaml.bak`.
     if create_file_if_absent(&bak_path, yml_content.as_bytes())? == CreateOutcome::AlreadyExists {
@@ -456,3 +498,6 @@ pub fn migrate_to_v1(json: &mut JsonValue) -> Result<()> {
     json["version"] = json!(1);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
