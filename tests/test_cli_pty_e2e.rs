@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+#[path = "cli/pty/cancellation.rs"]
+mod cancellation;
 mod common;
 #[path = "cli/pty.rs"]
 mod pty;
@@ -301,15 +303,12 @@ token = "token-b"
     ));
 }
 
-fn assert_clean_exit_and_terminal_restored(exit: &PtyExit) {
-    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
-    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
-
-    // Cursor visibility must be restored after menu exit (`\x1b[?25h` after last `\x1b[?25l`).
+pub(crate) fn assert_terminal_restored(exit: &PtyExit) {
+    // Cursor visibility must be restored after menu/prompt exit (`\x1b[?25h` after last `\x1b[?25l`).
     let last_hide = exit
         .raw_output
         .rfind("\x1b[?25l")
-        .expect("expected menu to emit cursor-hide sequence \\x1b[?25l");
+        .expect("expected prompt to emit cursor-hide sequence \\x1b[?25l");
     let last_show = exit
         .raw_output
         .rfind("\x1b[?25h")
@@ -319,7 +318,7 @@ fn assert_clean_exit_and_terminal_restored(exit: &PtyExit) {
         "cursor-show sequence must appear after last cursor-hide sequence"
     );
 
-    // Terminal canonical / signal / echo modes must be restored on clean exit.
+    // Terminal canonical / signal / echo modes must be restored on exit.
     assert!(
         exit.local_modes.contains(LocalModes::ICANON),
         "expected ICANON restored, got {:?}",
@@ -335,6 +334,12 @@ fn assert_clean_exit_and_terminal_restored(exit: &PtyExit) {
         "expected ECHO restored, got {:?}",
         exit.local_modes
     );
+}
+
+fn assert_clean_exit_and_terminal_restored(exit: &PtyExit) {
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert!(exit.plain_output.contains("Bye!"), "output:\n{}", exit.plain_output);
+    assert_terminal_restored(exit);
 }
 
 #[tokio::test]
