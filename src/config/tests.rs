@@ -387,3 +387,364 @@ cookie = "jwt_token=old-secret"
         fs::set_permissions(&config_path, perms).unwrap();
     }
 }
+
+#[test]
+fn persist_cookie_updates_merges_with_concurrent_edit_made_while_lock_held() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join(CONFIG_FILE);
+    fs::write(
+        &config_path,
+        r#"# keep header comment
+[config]
+locale = "en-US"
+
+[[jenkins]]
+# service A comment
+name = "svc-a"
+url = "http://127.0.0.1:8080/a"
+user = "alice"
+cookie = "jwt_token=old-a; keep_a=orig" # keep-inline-a
+
+[[jenkins]]
+name = "svc-b"
+url = "http://127.0.0.1:8080/b"
+user = "bob"
+cookie = "jwt_token=old-b; keep_b=orig" # keep-inline-b
+"#,
+    )
+    .unwrap();
+
+    // Hold `.jenkins.toml.lock`, start a waiter updating svc-a, edit svc-b while lock is held,
+    // then release so the waiter must re-read the updated file and merge cleanly.
+    let lock = FileLock::acquire(&config_path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_done_flag = worker_done.clone();
+    let path_for_worker = config_path.clone();
+    let handle = std::thread::spawn(move || {
+        let target = CookiePersistTarget {
+            index: 0,
+            url: "http://127.0.0.1:8080/a".to_string(),
+            name: "svc-a".to_string(),
+            user: "alice".to_string(),
+            allowed_keys: Some(["jwt_token".to_string()].into_iter().collect()),
+        };
+        tx.send(()).unwrap();
+        let res = persist_cookie_updates_in_file(
+            &path_for_worker,
+            &target,
+            &[("jwt_token".to_string(), "fresh-a".to_string())],
+        );
+        worker_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        res
+    });
+
+    rx.recv().unwrap();
+    let modified = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("jwt_token=old-b; keep_b=orig", "jwt_token=fresh-b; keep_b=orig");
+    atomic_write_file(&config_path, modified.as_bytes()).unwrap();
+    assert!(!worker_done.load(std::sync::atomic::Ordering::SeqCst));
+    drop(lock);
+
+    assert!(handle.join().unwrap().unwrap());
+    let rendered = fs::read_to_string(&config_path).unwrap();
+    assert!(rendered.contains("# keep header comment"));
+    assert!(rendered.contains("# service A comment"));
+    assert!(
+        rendered.contains(r#"cookie = "jwt_token=fresh-a; keep_a=orig" # keep-inline-a"#),
+        "inline comment dropped on svc-a:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"cookie = "jwt_token=fresh-b; keep_b=orig" # keep-inline-b"#),
+        "inline comment dropped on svc-b:\n{rendered}"
+    );
+    let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+    let entries = parsed["jenkins"].as_array().unwrap();
+    assert_eq!(entries[0]["cookie"].as_str(), Some("jwt_token=fresh-a; keep_a=orig"));
+    assert_eq!(entries[1]["cookie"].as_str(), Some("jwt_token=fresh-b; keep_b=orig"));
+
+    // Public URL API shares the same lock, preserves inline decor, and keeps full replacement semantics.
+    let lock = FileLock::acquire(&config_path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_done_flag = worker_done.clone();
+    let path_for_worker = config_path.clone();
+    let handle = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        let res = persist_cookie_by_url_in_file(&path_for_worker, "http://127.0.0.1:8080/b", "jwt_token=replaced-b");
+        worker_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        res
+    });
+
+    rx.recv().unwrap();
+    let modified = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("jwt_token=fresh-a; keep_a=orig", "jwt_token=newer-a; keep_a=orig");
+    atomic_write_file(&config_path, modified.as_bytes()).unwrap();
+    assert!(!worker_done.load(std::sync::atomic::Ordering::SeqCst));
+    drop(lock);
+
+    assert!(handle.join().unwrap().unwrap());
+    let rendered = fs::read_to_string(&config_path).unwrap();
+    assert!(
+        rendered.contains(r#"cookie = "jwt_token=replaced-b" # keep-inline-b"#),
+        "inline comment dropped by URL API:\n{rendered}"
+    );
+    let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+    let entries = parsed["jenkins"].as_array().unwrap();
+    assert_eq!(entries[0]["cookie"].as_str(), Some("jwt_token=newer-a; keep_a=orig"));
+    assert_eq!(entries[1]["cookie"].as_str(), Some("jwt_token=replaced-b"));
+}
+
+#[test]
+fn persist_cookie_updates_intersects_startup_and_latest_allowed_keys_and_supports_first_time_cookie_updates() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join(CONFIG_FILE);
+
+    // 1. User removed `sid` from on-disk `cookie` mid-run -> only `jwt_token` may be written.
+    fs::write(
+        &config_path,
+        r#"[[jenkins]]
+name = "primary"
+url = "http://127.0.0.1:8080/jenkins"
+user = "alice"
+cookie = "jwt_token=old-jwt; other=keep"
+"#,
+    )
+    .unwrap();
+    let target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: Some(["jwt_token".to_string(), "sid".to_string()].into_iter().collect()),
+    };
+    let updated = persist_cookie_updates_in_file(
+        &config_path,
+        &target,
+        &[
+            ("jwt_token".to_string(), "new-jwt".to_string()),
+            ("sid".to_string(), "revoked-sid".to_string()),
+            ("other".to_string(), "cli-override".to_string()),
+        ],
+    )
+    .unwrap();
+    assert!(updated);
+    let parsed: toml::Value = toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed["jenkins"][0]["cookie"].as_str(),
+        Some("jwt_token=new-jwt; other=keep")
+    );
+
+    // 2. First-time write when `[jenkins.cookie_refresh.cookie_updates]` is configured without an initial `cookie`.
+    let first_time_dir = tempdir().unwrap();
+    let first_time_path = first_time_dir.path().join(CONFIG_FILE);
+    fs::write(
+        &first_time_path,
+        r#"[[jenkins]]
+name = "primary"
+url = "http://127.0.0.1:8080/jenkins"
+user = "alice"
+
+[jenkins.cookie_refresh]
+url = "http://127.0.0.1:8080/auth/refresh"
+
+[jenkins.cookie_refresh.cookie_updates]
+jwt_token = "body.json:token"
+"#,
+    )
+    .unwrap();
+    let first_target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: Some(["jwt_token".to_string(), "sid".to_string()].into_iter().collect()),
+    };
+    assert!(persist_cookie_updates_in_file(
+        &first_time_path,
+        &first_target,
+        &[
+            ("jwt_token".to_string(), "first-jwt".to_string()),
+            ("sid".to_string(), "not-in-latest-cookie-updates".to_string()),
+        ],
+    )
+    .unwrap());
+    let parsed: toml::Value = toml::from_str(&fs::read_to_string(&first_time_path).unwrap()).unwrap();
+    assert_eq!(parsed["jenkins"][0]["cookie"].as_str(), Some("jwt_token=first-jwt"));
+
+    // 3. User removed both `cookie` and `cookie_refresh` -> revocation respected, nothing written.
+    let revoked_content = r#"[[jenkins]]
+name = "primary"
+url = "http://127.0.0.1:8080/jenkins"
+user = "alice"
+"#;
+    fs::write(&config_path, revoked_content).unwrap();
+    assert!(!persist_cookie_updates_in_file(
+        &config_path,
+        &target,
+        &[("jwt_token".to_string(), "should-not-write".to_string())],
+    )
+    .unwrap());
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), revoked_content);
+
+    // 4. Disallowed-only update (e.g. CLI `-c` temporary key) skips before acquiring any lock.
+    let no_lock_dir = tempdir().unwrap();
+    let no_lock_path = no_lock_dir.path().join(CONFIG_FILE);
+    let no_lock_content = r#"[[jenkins]]
+name = "primary"
+url = "http://127.0.0.1:8080/jenkins"
+user = "alice"
+cookie = "jwt_token=keep; extra=file"
+"#;
+    fs::write(&no_lock_path, no_lock_content).unwrap();
+    let narrow_target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: Some(["jwt_token".to_string()].into_iter().collect()),
+    };
+    assert!(!persist_cookie_updates_in_file(
+        &no_lock_path,
+        &narrow_target,
+        &[("extra".to_string(), "cli-temp".to_string())],
+    )
+    .unwrap());
+    assert_eq!(fs::read_to_string(&no_lock_path).unwrap(), no_lock_content);
+    assert!(!no_lock_dir.path().join(".jenkins.toml.lock").exists());
+}
+
+#[test]
+fn persist_cookie_rejects_corrupt_type_error_and_missing_config_without_overwriting() {
+    let target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: Some(["jwt_token".to_string()].into_iter().collect()),
+    };
+    let secret = "SUPER_SECRET_COOKIE_VALUE";
+
+    for broken in [
+        "[[jenkins]]\nname = [unterminated\n",
+        "[config]\ntimeout = \"not-an-int\"\n\n[[jenkins]]\nname = \"primary\"\nurl = \"http://127.0.0.1:8080/jenkins\"\nuser = \"alice\"\ncookie = \"jwt_token=old\"\n",
+        "[[jenkins]]\nname = \"primary\"\nurl = \"http://127.0.0.1:8080/jenkins\"\nuser = \"alice\"\ncookie = 12345\n",
+    ] {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE);
+        fs::write(&config_path, broken).unwrap();
+
+        let err = persist_cookie_updates_in_file(
+            &config_path,
+            &target,
+            &[("jwt_token".to_string(), secret.to_string())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains(secret), "error leaked cookie: {err}");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), broken);
+
+        let url_err = persist_cookie_by_url_in_file(
+            &config_path,
+            "http://127.0.0.1:8080/jenkins",
+            &format!("jwt_token={secret}"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!url_err.contains(secret), "error leaked cookie: {url_err}");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), broken);
+    }
+
+    // Missing file: returns Ok(false), never recreates config, never creates lock file.
+    let missing_dir = tempdir().unwrap();
+    let missing_path = missing_dir.path().join(CONFIG_FILE);
+    assert!(
+        !persist_cookie_updates_in_file(&missing_path, &target, &[("jwt_token".to_string(), secret.to_string())],)
+            .unwrap()
+    );
+    assert!(!persist_cookie_by_url_in_file(
+        &missing_path,
+        "http://127.0.0.1:8080/jenkins",
+        &format!("jwt_token={secret}"),
+    )
+    .unwrap());
+    assert!(!missing_path.exists());
+    assert!(!missing_dir.path().join(".jenkins.toml.lock").exists());
+}
+
+#[test]
+fn persist_cookie_lock_timeout_fails_without_lockless_fallback_and_read_creates_no_lock() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join(CONFIG_FILE);
+    let lock_path = dir.path().join(".jenkins.toml.lock");
+    let original = r#"[config]
+locale = "en-US"
+
+[[jenkins]]
+name = "primary"
+url = "http://127.0.0.1:8080/jenkins"
+user = "alice"
+cookie = "jwt_token=old-secret"
+"#;
+    fs::write(&config_path, original).unwrap();
+
+    // Normal read and empty/no-allowed-keys writes must not create `.jenkins.toml.lock`.
+    let loaded = load_config_from_path(&config_path).unwrap();
+    assert_eq!(loaded.jenkins.len(), 1);
+    assert!(!lock_path.exists());
+
+    let empty_target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: None,
+    };
+    assert!(!persist_cookie_updates_in_file(
+        &config_path,
+        &empty_target,
+        &[("jwt_token".to_string(), "fresh".to_string())],
+    )
+    .unwrap());
+    assert!(!lock_path.exists());
+
+    // Hold lock: both persistence entry points must time out cleanly without falling back to lockless write.
+    let _guard = FileLock::acquire(&config_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "lock file mode should be 0600, got {:o}", mode);
+    }
+
+    let target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: Some(["jwt_token".to_string()].into_iter().collect()),
+    };
+    let secret = "FRESH_TIMEOUT_SECRET";
+    let err = persist_cookie_updates_in_file(&config_path, &target, &[("jwt_token".to_string(), secret.to_string())])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Timed out waiting for lock"), "unexpected error: {err}");
+    assert!(!err.contains(secret), "error leaked cookie: {err}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+
+    let url_err = persist_cookie_by_url_in_file(
+        &config_path,
+        "http://127.0.0.1:8080/jenkins",
+        &format!("jwt_token={secret}"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        url_err.contains("Timed out waiting for lock"),
+        "unexpected error: {url_err}"
+    );
+    assert!(!url_err.contains(secret), "error leaked cookie: {url_err}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+}
