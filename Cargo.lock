@@ -988,6 +988,7 @@ dependencies = [
  "dirs",
  "fluent",
  "fluent-langneg 0.14.2",
+ "getrandom 0.4.3",
  "indexmap",
  "indicatif",
  "jiff",
