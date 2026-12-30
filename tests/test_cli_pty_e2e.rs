@@ -5,6 +5,8 @@ mod cancellation;
 mod common;
 #[path = "cli/pty/history_and_presets.rs"]
 mod history_and_presets;
+#[path = "cli/pty/presets_concurrency.rs"]
+mod presets_concurrency;
 #[path = "cli/pty.rs"]
 mod pty;
 #[path = "cli/shared.rs"]

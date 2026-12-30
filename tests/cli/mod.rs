@@ -5,6 +5,8 @@ mod history_concurrency;
 #[cfg(unix)]
 mod persistence_reliability;
 #[cfg(unix)]
+mod presets_concurrency;
+#[cfg(unix)]
 mod service_match_and_cookie;
 mod shared;
 
