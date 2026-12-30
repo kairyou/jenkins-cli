@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use crate::models::{CookieRefreshConfig, CookieRefreshRequest};
 use crate::test_support::mock_jenkins::{ExpectedExchange, MockResponse, ScriptedJenkinsServer};
 
+use super::super::cancellation::{format_state_for_debug, format_target_for_debug};
+use super::super::polling::should_emit_retry_warning;
+use super::super::target::{ActiveTarget, TargetState};
 use super::super::JenkinsClient;
 
 #[tokio::test]
@@ -184,4 +187,35 @@ async fn http_status_and_location_errors_keep_single_code_and_omit_urls_and_bodi
         assert!(!err.contains("HTTP_BODY_SECRET"), "body leaked: {err}");
     }
     server.finish().await;
+}
+
+#[test]
+fn polling_warning_schedule_is_bounded_and_cancel_debug_redacts_values() {
+    assert_eq!(should_emit_retry_warning(1), Some(false));
+    assert_eq!(should_emit_retry_warning(2), None);
+    assert_eq!(should_emit_retry_warning(5), Some(false));
+    assert_eq!(should_emit_retry_warning(10), None);
+    assert_eq!(should_emit_retry_warning(15), Some(true));
+    for n in 16..=100 {
+        assert_eq!(should_emit_retry_warning(n), None, "warning not bounded at {n}");
+    }
+
+    assert_eq!(
+        format_target_for_debug(&Some(ActiveTarget::Build(
+            "https://alice:CANCEL_PASS@ci.example.com/job/secret-path/11?token=CANCEL_QUERY".to_string(),
+        ))),
+        "Build"
+    );
+    assert_eq!(
+        format_state_for_debug(&TargetState::Completed {
+            id: Some(11),
+            result: Some("SUCCESS".to_string()),
+        }),
+        "Completed(id=Some(11), result=SUCCESS)"
+    );
+    let untrusted = format_state_for_debug(&TargetState::Completed {
+        id: Some(11),
+        result: Some("SECRET_ARBITRARY_RESULT_中文".to_string()),
+    });
+    assert_eq!(untrusted, "Completed(id=Some(11), result=<other>)");
 }

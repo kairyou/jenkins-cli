@@ -583,10 +583,15 @@ async fn menu(
         let current_parameters = {
             let mut client_guard = client.write().await; // write for set job_url
             client_guard.job_url = Some(job_url.to_string());
-            client_guard
-                .get_job_parameters(&job_url)
-                .await
-                .expect(&t!("get-job-parameters-failed"))
+            match client_guard.get_job_parameters(&job_url).await {
+                Ok(params) => params,
+                Err(e) => {
+                    eprintln!("{}: {}", t!("get-job-parameters-failed"), e);
+                    CTRL_C.set_app_running(false);
+                    prepare_terminal_for_exit();
+                    std::process::exit(1);
+                }
+            }
         };
 
         // Select parameter source and build parameters. Keep this loop inside the

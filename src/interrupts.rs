@@ -405,24 +405,37 @@ pub async fn spawn_ctrl_c_key_listener(sender: mpsc::UnboundedSender<()>) {
                     continue;
                 }
                 if !raw_enabled {
-                    let _ = crossterm::terminal::enable_raw_mode();
-                    debug_ctrlc!("key listener: raw enabled");
+                    match crossterm::terminal::enable_raw_mode() {
+                        Ok(()) => debug_ctrlc!("key listener: raw enabled"),
+                        Err(_) => {
+                            drop(input_guard);
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    }
                 }
 
-                if let Ok(true) = event::poll(Duration::from_millis(100)) {
-                    if let Ok(Event::Key(key_event)) = event::read() {
-                        if key_event.kind == KeyEventKind::Press {
-                            let is_ctrl_c = matches!(key_event.code, KeyCode::Char('\u{3}'))
-                                || (matches!(key_event.code, KeyCode::Char('c' | 'C'))
-                                    && key_event.modifiers.contains(KeyModifiers::CONTROL));
-                            if is_ctrl_c {
-                                debug_ctrlc!("key listener: detected");
-                                if CTRL_C.phase() == CtrlCPhase::Cancelling {
-                                    force_exit();
+                match event::poll(Duration::from_millis(100)) {
+                    Ok(true) => {
+                        if let Ok(Event::Key(key_event)) = event::read() {
+                            if key_event.kind == KeyEventKind::Press {
+                                let is_ctrl_c = matches!(key_event.code, KeyCode::Char('\u{3}'))
+                                    || (matches!(key_event.code, KeyCode::Char('c' | 'C'))
+                                        && key_event.modifiers.contains(KeyModifiers::CONTROL));
+                                if is_ctrl_c {
+                                    debug_ctrlc!("key listener: detected");
+                                    if CTRL_C.phase() == CtrlCPhase::Cancelling {
+                                        force_exit();
+                                    }
+                                    let _ = sender.send(());
                                 }
-                                let _ = sender.send(());
                             }
                         }
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        drop(input_guard);
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
             } else {
