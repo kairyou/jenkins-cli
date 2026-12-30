@@ -21,7 +21,7 @@ impl JenkinsClient {
     pub(super) async fn get_build_identity(&self, build_url: &str) -> Result<BuildIdentity, anyhow::Error> {
         let api_url = format_url(&format!("{}/api/json?tree=number,url", build_url));
         let response = self.get_with_refresh(&api_url).await?;
-        let build_info: serde_json::Value = response.json().await?;
+        let build_info: serde_json::Value = Self::read_response_json(response).await?;
         let number = build_info["number"]
             .as_u64()
             .ok_or_else(|| anyhow!("missing upstream build number"))?;
@@ -43,7 +43,7 @@ impl JenkinsClient {
             job_url
         ));
         let response = self.get_with_refresh(&api_url).await?;
-        let job_info: serde_json::Value = response.json().await?;
+        let job_info: serde_json::Value = Self::read_response_json(response).await?;
         let Some(builds) = job_info["builds"].as_array() else {
             return Ok(None);
         };

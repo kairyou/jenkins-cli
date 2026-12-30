@@ -7,8 +7,7 @@ use crate::utils::format_url;
 
 impl JenkinsClient {
     fn base_url_with_trailing_slash(&self) -> Result<Url, anyhow::Error> {
-        let mut url =
-            Url::parse(&self.base_url).map_err(|e| anyhow!("Invalid Jenkins base URL '{}': {}", self.base_url, e))?;
+        let mut url = Url::parse(&self.base_url).map_err(|e| anyhow!("Invalid Jenkins base URL: {}", e))?;
         if !url.path().ends_with('/') {
             let path = format!("{}/", url.path());
             url.set_path(&path);

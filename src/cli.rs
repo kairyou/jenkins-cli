@@ -27,7 +27,7 @@ use crate::{
     models::JenkinsConfig,
     prompt::{self, job_parameters::prompt_job_parameters},
     update::{check_update, notify_if_update_available, precheck_update_status},
-    utils::{clear_screen, current_timestamp, format_url, prepare_terminal_for_exit},
+    utils::{clear_screen, current_timestamp, format_url, prepare_terminal_for_exit, sanitize_url_for_display},
 };
 
 pub async fn run() {
@@ -654,7 +654,7 @@ async fn menu(
     };
 
     // clear_screen();
-    println!("Job URL: {}", job_url.underline().blue());
+    println!("Job URL: {}", sanitize_url_for_display(&job_url).underline().blue());
     // println!("user_params: {:?}", user_params);
     // std::process::exit(1); // debug params
 
@@ -760,7 +760,9 @@ async fn menu(
             // }
             println!(
                 "Log URL: {}",
-                format_url(&format!("{}/consoleText", build_url)).underline().blue(),
+                sanitize_url_for_display(&format_url(&format!("{}/consoleText", build_url)))
+                    .underline()
+                    .blue(),
             );
         }
     }

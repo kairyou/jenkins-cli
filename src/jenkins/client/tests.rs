@@ -1,3 +1,5 @@
+mod diagnostics;
+
 use super::downstream::{build_matches_upstream, BuildIdentity, DownstreamBuild};
 use super::target::{StopAttempt, TargetState};
 use super::url::{build_relative_url_to_job_url, extract_queue_item_id};
@@ -695,55 +697,13 @@ async fn cookie_refresh_resolves_templates_and_extracts_body_json_cookie_updates
     assert_eq!(refresh_body, json!({ "refreshToken": "rt-0" }));
 }
 
-#[test]
-fn truncate_body_respects_utf8_char_boundaries_and_byte_limit() {
-    use super::JenkinsClient;
-
-    let exact_ascii = "a".repeat(1200);
-    assert_eq!(JenkinsClient::truncate_body(&exact_ascii), exact_ascii);
-
-    let over_ascii = "a".repeat(1201);
-    assert_eq!(
-        JenkinsClient::truncate_body(&over_ascii),
-        format!("{}...[truncated]", "a".repeat(1200))
-    );
-
-    // 1199 ASCII bytes + 3-byte Chinese chars straddling byte 1200
-    let crossing_zh = format!("{}中文错误", "x".repeat(1199));
-    let truncated_zh = JenkinsClient::truncate_body(&crossing_zh);
-    assert_eq!(truncated_zh, format!("{}...[truncated]", "x".repeat(1199)));
-    assert!(truncated_zh.strip_suffix("...[truncated]").unwrap().len() <= 1200);
-
-    // 1197 ASCII bytes + 3-byte Chinese char landing exactly on byte 1200
-    let exact_zh_boundary = format!("{}中文错误", "x".repeat(1197));
-    assert_eq!(
-        JenkinsClient::truncate_body(&exact_zh_boundary),
-        format!("{}中...[truncated]", "x".repeat(1197))
-    );
-
-    // 4-byte emoji straddling byte 1200
-    let crossing_emoji = format!("{}🚀abc", "x".repeat(1198));
-    assert_eq!(
-        JenkinsClient::truncate_body(&crossing_emoji),
-        format!("{}...[truncated]", "x".repeat(1198))
-    );
-
-    // Exact 1200 bytes of 4-byte emoji (300 * 4 = 1200) vs 1204 bytes (301 * 4)
-    let exact_emoji = "🚀".repeat(300);
-    assert_eq!(JenkinsClient::truncate_body(&exact_emoji), exact_emoji);
-    let over_emoji = "🚀".repeat(301);
-    assert_eq!(
-        JenkinsClient::truncate_body(&over_emoji),
-        format!("{}...[truncated]", "🚀".repeat(300))
-    );
-}
-
 #[tokio::test]
 async fn cookie_refresh_non_json_multibyte_error_body_returns_err_without_panicking() {
     use super::*;
     use crate::models::CookieRefreshConfig;
 
-    let invalid_body = format!("{}中文错误", "x".repeat(1199));
+    let body_secret = "SECRET_BODY_中文错误_🚀";
+    let invalid_body = format!("{}{body_secret}", "x".repeat(1199));
     let server = ScriptedJenkinsServer::start(vec![ExpectedExchange::new(
         "POST",
         "/auth/refresh",
@@ -758,16 +718,16 @@ async fn cookie_refresh_non_json_multibyte_error_body_returns_err_without_panick
         ..Default::default()
     };
 
-    let mut client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
-    client.cookie_store = CookieStore::new(None, None);
+    let client = JenkinsClient::new(server.url(), None, None, Some(refresh_config), None);
 
     let err = client
         .trigger_build(&format!("{}/job/demo", server.url()), HashMap::new())
         .await
         .expect_err("non-JSON cookie refresh body should return an error without panicking");
-    let msg = err.to_string();
-    assert!(msg.contains("Response is not valid JSON"), "unexpected error: {msg}");
-    assert!(msg.contains("...[truncated]"), "expected truncated body marker: {msg}");
+    let msg = format!("{err:#}");
+    assert_eq!(msg, "Response is not valid JSON");
+    assert!(!msg.contains(body_secret), "error leaked multibyte body: {msg}");
+    assert!(!msg.contains("中文错误"), "error leaked Unicode body fragment: {msg}");
 
     let requests = server.finish().await;
     assert_eq!(requests.len(), 1);

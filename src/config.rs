@@ -490,11 +490,7 @@ fn persist_cookie_updates_in_file(
 
 fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &str) -> Result<bool> {
     if crate::utils::debug_enabled() {
-        crate::utils::debug_line(&format!(
-            "[debug] persist_cookie_for_url: path={}, url={}",
-            config_path.display(),
-            target_url
-        ));
+        crate::utils::debug_line("[debug] persist_cookie_for_url: updating matched entry");
     }
 
     mutate_config_cookies_locked(config_path, |_parsed_config, doc| {

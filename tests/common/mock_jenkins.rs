@@ -161,11 +161,19 @@ async fn write_http_response(stream: &mut TcpStream, response: &MockResponse) {
     if let Some(delay) = response.delay {
         tokio::time::sleep(delay).await;
     }
-    let mut raw = format!(
-        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        response.status,
-        response.body.len()
-    );
+    let has_content_length = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    let mut raw = if has_content_length {
+        format!("HTTP/1.1 {}\r\nConnection: close\r\n", response.status)
+    } else {
+        format!(
+            "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            response.status,
+            response.body.len()
+        )
+    };
     for (name, value) in &response.headers {
         raw.push_str(&format!("{name}: {value}\r\n"));
     }

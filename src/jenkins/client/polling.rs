@@ -10,7 +10,9 @@ use super::{ActiveTarget, JenkinsClient, PollEndReason};
 use crate::i18n::macros::t;
 use crate::jenkins::console_html::{self, DownstreamJobLink};
 use crate::jenkins::Event;
-use crate::utils::{clear_screen, delay, finish_terminal_line, format_url, reset_terminal_line};
+use crate::utils::{
+    clear_screen, delay, finish_terminal_line, format_url, reset_terminal_line, sanitize_url_for_display,
+};
 use crate::{spinner, terminal};
 
 impl JenkinsClient {
@@ -21,8 +23,8 @@ impl JenkinsClient {
         queue_url: &str,
         event_receiver: &mut mpsc::Receiver<Event>,
     ) -> Result<String, anyhow::Error> {
-        let queue_id = extract_queue_item_id(queue_url, Some(&self.base_url))
-            .ok_or_else(|| anyhow!("Invalid queue URL: {}", queue_url))?;
+        let queue_id =
+            extract_queue_item_id(queue_url, Some(&self.base_url)).ok_or_else(|| anyhow!("Invalid queue URL"))?;
         self.set_active_target(Some(ActiveTarget::Queue(queue_id)));
         let api_url = self.queue_item_api_url(queue_id)?;
         let mut spinner = Some(spinner::Spinner::new(t!("polling-queue-item")));
@@ -42,7 +44,7 @@ impl JenkinsClient {
                             continue;
                         }
                     };
-                    let queue_item: serde_json::Value = match response.json().await {
+                    let queue_item: serde_json::Value = match Self::read_response_json(response).await {
                         Ok(queue_item) => queue_item,
                         Err(error) => {
                             status_failures += 1;
@@ -59,10 +61,11 @@ impl JenkinsClient {
                         // if let Some(build_url) = executable["url"].as_str() // maybe domain is different
                         if let Some(build_url) = self.build_url_from_queue_executable(executable) {
                             self.set_active_target(Some(ActiveTarget::Build(build_url.clone())));
+                            let display_build_url = sanitize_url_for_display(&build_url);
                             if let Some(sp) = spinner.take() {
-                                sp.finish_with_message(format!("Build URL: {}", build_url.underline().blue()));
+                                sp.finish_with_message(format!("Build URL: {}", display_build_url.underline().blue()));
                             } else {
-                                println!("Build URL: {}", build_url.underline().blue());
+                                println!("Build URL: {}", display_build_url.underline().blue());
                             }
                             break Ok(build_url);
                         }
@@ -168,7 +171,7 @@ impl JenkinsClient {
                             continue;
                         }
                     };
-                    let build_info: serde_json::Value = match response.json().await {
+                    let build_info: serde_json::Value = match Self::read_response_json(response).await {
                         Ok(build_info) => build_info,
                         Err(error) => {
                             status_failures += 1;
@@ -330,7 +333,7 @@ impl JenkinsClient {
             .and_then(|v| v.parse().ok())
             .unwrap_or(start);
 
-        let console_log = response.text().await?;
+        let console_log = Self::read_response_text(response).await?;
 
         Ok((console_log, new_offset))
     }
@@ -340,7 +343,7 @@ impl JenkinsClient {
     pub async fn get_jenkins_console_log(&self, build_url: &str) -> Result<(), anyhow::Error> {
         let api_url = format_url(&format!("{}/consoleText", build_url));
         let response = self.get_with_refresh(&api_url).await?;
-        let console_log = response.text().await?;
+        let console_log = Self::read_response_text(response).await?;
         clear_screen();
         println!("{}", console_log);
         Ok(())
@@ -406,7 +409,7 @@ impl JenkinsClient {
             terminal::print_line(format!(
                 "{} {}",
                 t!("following-downstream-build", "name" => build.job.label.clone()),
-                build.build_url.underline().blue()
+                sanitize_url_for_display(&build.build_url).underline().blue()
             ));
             if let Err(e) =
                 Box::pin(self.poll_build_status_inner(&build.build_url, event_receiver, true, visited_builds)).await

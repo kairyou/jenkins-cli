@@ -196,8 +196,10 @@ impl CookieStore {
 
     fn apply_in_memory(&self, updates: &[(String, String)]) -> String {
         if crate::utils::debug_enabled() {
-            let keys: Vec<_> = updates.iter().map(|(k, _)| k.as_str()).collect();
-            crate::utils::debug_line(&format!("[debug] cookie: applying updates for keys {:?}", keys));
+            crate::utils::debug_line(&format!(
+                "[debug] cookie: applying {} update(s) in memory",
+                updates.len()
+            ));
         }
 
         let mut current_guard = self.current.lock().unwrap();
