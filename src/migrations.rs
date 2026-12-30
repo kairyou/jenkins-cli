@@ -1,8 +1,12 @@
 use crate::config::{ensure_data_dir, validate_config_toml};
 use crate::constants::ParamType;
 use crate::i18n::macros::t;
-use crate::jenkins::history::HISTORY_FILE;
-use crate::persistence::{create_file_if_absent, path_exists, read_regular_file_to_string, CreateOutcome};
+use crate::jenkins::history::{History, HISTORY_FILE};
+use crate::jenkins::ParamInfo;
+use crate::persistence::{
+    atomic_write_file, create_file_if_absent, format_toml_parse_error, path_exists, read_regular_file_to_string,
+    CreateOutcome,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use dirs::home_dir;
 use indexmap::IndexMap;
@@ -10,7 +14,6 @@ use serde_json::json;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_HISTORY_VERSION: u32 = 1; // latest version
@@ -184,93 +187,187 @@ pub fn migrate_history_location(history_path: &PathBuf) -> Result<()> {
 
 /// Migrate history to the latest version
 pub fn migrate_history() -> Result<()> {
-    let history_path = ensure_data_dir()?.join(HISTORY_FILE);
-    let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
-    // v0: YAML => TOML
+    let data_dir = ensure_data_dir()?;
+    let history_path = data_dir.join(HISTORY_FILE);
+    let home_dir = home_dir().ok_or_else(|| anyhow!(t!("get-home-dir-failed")))?;
     let yaml_path = home_dir.join(".jenkins_history.yaml");
-    migrate_history_yaml_to_toml(&yaml_path, &history_path)?;
-    migrate_history_location(&history_path)?;
+    let old_toml_path = home_dir.join(".jenkins_history.toml");
 
-    if !history_path.exists() {
+    if !path_exists(&history_path)? {
+        if path_exists(&yaml_path)? && path_exists(&old_toml_path)? {
+            bail!(
+                "Multiple legacy history files exist ({} and {}); refusing to overwrite",
+                yaml_path.display(),
+                old_toml_path.display()
+            );
+        }
+        migrate_history_yaml_to_toml(&yaml_path, &history_path)?;
+        migrate_history_location(&history_path)?;
+    }
+
+    if !path_exists(&history_path)? {
         return Ok(());
     }
 
-    let file = std::fs::File::open(&history_path).context("Failed to open history file")?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut content = String::new();
-    reader
-        .read_to_string(&mut content)
-        .context("Failed to read file content")?;
+    let content = read_regular_file_to_string(&history_path)
+        .with_context(|| format!("Failed to read history file {}", history_path.display()))?;
 
     if content.trim().is_empty() {
+        // An empty current history.toml coexisting with a legacy source is ambiguous:
+        // preserve all files and let the caller warn & disable history for this run.
+        if path_exists(&yaml_path)? || path_exists(&old_toml_path)? {
+            bail!(
+                "Empty {} coexists with legacy history file; refusing to overwrite or ignore legacy data",
+                history_path.display()
+            );
+        }
         return Ok(());
     }
 
-    // TOML => JSON
-    let mut json_value: JsonValue = toml::from_str(&content).context("Failed to parse TOML")?;
-    let version = json_value.get("version").and_then(JsonValue::as_u64).unwrap_or(0);
-    // println!("migrate_history: version = {}", version);
-
-    if version < CURRENT_HISTORY_VERSION as u64 {
-        for v in version..CURRENT_HISTORY_VERSION as u64 {
-            match v {
-                0 => migrate_to_v1(&mut json_value)?,
-                // 1 => migrate_to_v2(&mut json_value)?,
-                _ => break,
-            }
-        }
-
-        let migrated_toml = toml::to_string(&json_value).context("Failed to convert JSON to TOML")?;
-        fs::write(&history_path, migrated_toml).context("Failed to write migrated history")?;
+    let mut json_value: JsonValue =
+        toml::from_str(&content).map_err(|err| anyhow!(format_toml_parse_error(&history_path, &content, &err)))?;
+    if let Some(migrated_toml) = plan_history_upgrade(&history_path, &content, &mut json_value)? {
+        atomic_write_file(&history_path, migrated_toml.as_bytes()).context("Failed to write migrated history")?;
     }
 
     Ok(())
 }
 
+/// Validate a parsed history document and return `Ok(Some(v1_toml))` only when a verified
+/// v0 -> v1 upgrade is required and the upgraded result deserializes cleanly as `History`.
+fn plan_history_upgrade(path: &Path, raw_content: &str, json_value: &mut JsonValue) -> Result<Option<String>> {
+    let Some(root_obj) = json_value.as_object() else {
+        bail!("Invalid history format in {}: expected TOML table", path.display());
+    };
+
+    let version = match root_obj.get("version") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(v) => Some(v),
+            None => bail!("Invalid history file version in {}", path.display()),
+        },
+    };
+
+    if let Some(v) = version {
+        if v > CURRENT_HISTORY_VERSION as u64 {
+            bail!(
+                "Unsupported history file version {} in {} (max supported: {})",
+                v,
+                path.display(),
+                CURRENT_HISTORY_VERSION
+            );
+        }
+    }
+
+    let Some(entries) = root_obj.get("entries").and_then(JsonValue::as_array) else {
+        bail!(
+            "Invalid history format in {}: missing or non-array entries",
+            path.display()
+        );
+    };
+
+    let mut has_legacy_user_params = false;
+    for entry in entries {
+        let Some(entry_obj) = entry.as_object() else {
+            bail!("Invalid history entry in {}: expected table", path.display());
+        };
+        let has_params = entry_obj.contains_key("params");
+        let has_user_params = entry_obj.contains_key("user_params");
+        if has_params && has_user_params {
+            bail!(
+                "Invalid history entry in {}: cannot contain both params and user_params",
+                path.display()
+            );
+        }
+        if has_user_params {
+            has_legacy_user_params = true;
+        }
+    }
+
+    if version == Some(CURRENT_HISTORY_VERSION as u64) {
+        if has_legacy_user_params {
+            bail!(
+                "Version {} history {} cannot contain legacy user_params",
+                CURRENT_HISTORY_VERSION,
+                path.display()
+            );
+        }
+        toml::from_str::<History>(raw_content)
+            .map_err(|err| anyhow!(format_toml_parse_error(path, raw_content, &err)))?;
+        return Ok(None);
+    }
+
+    // Only treat an unversioned file as already-v1 when no legacy `user_params` fields exist
+    // AND it deserializes cleanly as the current `History` schema.
+    if version.is_none() && !has_legacy_user_params && toml::from_str::<History>(raw_content).is_ok() {
+        return Ok(None);
+    }
+
+    migrate_to_v1(json_value)?;
+    let migrated_toml = toml::to_string(json_value).context("Failed to convert migrated history to TOML")?;
+    toml::from_str::<History>(&migrated_toml)
+        .map_err(|_| anyhow!("Migrated history for {} failed schema validation", path.display()))?;
+    Ok(Some(migrated_toml))
+}
+
 // 1. add ParamInfo(type/value)
 // 2. rename user_params to params
 pub fn migrate_to_v1(json: &mut JsonValue) -> Result<()> {
-    json["version"] = json!(1);
-    if let Some(entries) = json.get_mut("entries").and_then(JsonValue::as_array_mut) {
-        for entry in entries {
-            let params_key = if entry.get("params").is_some() {
-                "params"
-            } else if entry.get("user_params").is_some() {
-                "user_params"
-            } else {
-                continue; // if no params or user_params, skip this entry
+    let entries = json
+        .get_mut("entries")
+        .and_then(JsonValue::as_array_mut)
+        .ok_or_else(|| anyhow!("Invalid v0 history: missing or non-array entries"))?;
+
+    for entry in entries {
+        let Some(entry_obj) = entry.as_object_mut() else {
+            bail!("Invalid v0 history entry: expected table");
+        };
+
+        let has_params = entry_obj.contains_key("params");
+        let has_user_params = entry_obj.contains_key("user_params");
+        if has_params && has_user_params {
+            bail!("Invalid v0 history entry: cannot contain both params and user_params");
+        }
+
+        let params_key = if has_params {
+            "params"
+        } else if has_user_params {
+            "user_params"
+        } else {
+            continue;
+        };
+
+        if let Some(params) = entry_obj.remove(params_key) {
+            let JsonValue::Object(map) = params else {
+                bail!("Invalid v0 history entry: {params_key} must be a table");
             };
-
-            if let Some(params) = entry.get_mut(params_key) {
-                let new_params = match params.take() {
-                    JsonValue::Object(map) => {
-                        let mut new_map = serde_json::Map::new();
-                        for (key, value) in map {
-                            let sensitive_keywords = ["password", "token"];
-                            let param_type = if sensitive_keywords
-                                .iter()
-                                .any(|keyword| key.to_lowercase().contains(keyword))
-                            {
-                                ParamType::Password
-                            } else {
-                                ParamType::String
-                            };
-                            let param_info = json!({
-                                "value": value.as_str().unwrap_or_default().to_string(),
-                                "type": param_type,
-                            });
-                            new_map.insert(key, param_info);
-                        }
-                        JsonValue::Object(new_map)
+            let mut new_map = serde_json::Map::new();
+            for (key, value) in map {
+                let converted = match value {
+                    JsonValue::String(s) => {
+                        let sensitive_keywords = ["password", "token"];
+                        let param_type = if sensitive_keywords
+                            .iter()
+                            .any(|keyword| key.to_lowercase().contains(keyword))
+                        {
+                            ParamType::Password
+                        } else {
+                            ParamType::String
+                        };
+                        json!({
+                            "value": s,
+                            "type": param_type,
+                        })
                     }
-                    _ => JsonValue::Object(serde_json::Map::new()),
+                    JsonValue::Object(ref _obj) if serde_json::from_value::<ParamInfo>(value.clone()).is_ok() => value,
+                    _ => bail!("Unsupported parameter value for key in v0 history"),
                 };
-                entry["params"] = new_params;
+                new_map.insert(key, converted);
             }
-
-            // delete old user_params
-            entry.as_object_mut().unwrap().remove("user_params");
+            entry_obj.insert("params".to_string(), JsonValue::Object(new_map));
         }
     }
+
+    json["version"] = json!(1);
     Ok(())
 }

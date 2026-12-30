@@ -3,14 +3,15 @@ use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, FuzzySelect};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
-use crate::config::DATA_DIR;
+use crate::config::ensure_data_dir;
 use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
+use crate::persistence::{
+    atomic_write_file, create_file_if_absent, format_toml_parse_error, read_regular_file_to_string,
+};
 use crate::prompt::{self, job_parameters::prompt_job_parameters};
 use crate::utils::{self, current_timestamp};
 
@@ -193,10 +194,9 @@ enum PresetListSelection {
 
 impl PresetStore {
     pub fn new() -> Result<Self> {
-        let file_path = DATA_DIR.join(PRESETS_FILE);
-        if !file_path.exists() {
-            fs::File::create(&file_path).context("Failed to create presets file")?;
-        }
+        let data_dir = ensure_data_dir()?;
+        let file_path = data_dir.join(PRESETS_FILE);
+        create_file_if_absent(&file_path, b"")?;
 
         let mut store = Self {
             jobs: vec![],
@@ -208,49 +208,36 @@ impl PresetStore {
     }
 
     pub fn load_presets(&mut self) -> Result<()> {
-        let file = File::open(&self.file_path).context("Failed to open presets file")?;
-        let metadata = file.metadata().context("Failed to get presets file metadata")?;
-        if metadata.len() == 0 {
+        let content = read_regular_file_to_string(&self.file_path)
+            .with_context(|| format!("Failed to read presets file {}", self.file_path.display()))?;
+        if content.trim().is_empty() {
             self.jobs = vec![];
             self.version = Some(CURRENT_PRESETS_VERSION);
             return Ok(());
         }
 
-        let mut content = String::new();
-        let mut reader = BufReader::new(file);
-        reader
-            .read_to_string(&mut content)
-            .context("Failed to read presets file content")?;
-
-        match toml::from_str::<PresetStore>(content.trim()) {
-            Ok(file_store) => {
-                self.jobs = file_store.jobs;
-                // Reading an older representation is supported; saving it
-                // upgrades the file to the current compact representation.
-                self.version = Some(CURRENT_PRESETS_VERSION);
-                Ok(())
-            }
-            Err(_) => {
-                self.jobs = vec![];
-                self.version = Some(CURRENT_PRESETS_VERSION);
-                Ok(())
+        let file_store: PresetStore = toml::from_str(&content)
+            .map_err(|err| anyhow::anyhow!(format_toml_parse_error(&self.file_path, &content, &err)))?;
+        if let Some(version) = file_store.version {
+            if version > CURRENT_PRESETS_VERSION {
+                anyhow::bail!(
+                    "Unsupported presets file version {} in {} (max supported: {})",
+                    version,
+                    self.file_path.display(),
+                    CURRENT_PRESETS_VERSION
+                );
             }
         }
+        self.jobs = file_store.jobs;
+        // Reading an older representation is supported; saving it
+        // upgrades the file to the current compact representation.
+        self.version = Some(CURRENT_PRESETS_VERSION);
+        Ok(())
     }
 
     pub fn save_presets(&self) -> Result<()> {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.file_path)
-            .context("Failed to open presets file for writing")?;
-        let mut writer = BufWriter::new(file);
         let content = toml::to_string(self).context("Failed to serialize presets")?;
-        writer
-            .write_all(content.as_bytes())
-            .context("Failed to write presets file")?;
-        Ok(())
+        atomic_write_file(&self.file_path, content.as_bytes())
     }
 
     pub fn get_job_presets(&self, identity: &JobPresetIdentity) -> Option<JobPresets> {
@@ -294,6 +281,7 @@ impl PresetStore {
             anyhow::bail!("Preset name cannot be empty");
         }
 
+        let prev_jobs = self.jobs.clone();
         let now = current_timestamp();
         let job = self.ensure_job(identity);
         job.last_preset = Some(name.to_string());
@@ -312,16 +300,28 @@ impl PresetStore {
             });
         }
 
-        self.save_presets()
+        if let Err(err) = self.save_presets() {
+            self.jobs = prev_jobs;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn mark_preset_used(&mut self, identity: &JobPresetIdentity, preset_name: &str) -> Result<()> {
+        let prev_jobs = self.jobs.clone();
         let now = current_timestamp();
+        let mut changed = false;
         if let Some(job) = self.jobs.iter_mut().find(|job| Self::matches_job(job, identity)) {
-            job.last_preset = Some(preset_name.to_string());
             if let Some(preset) = job.presets.iter_mut().find(|preset| preset.name == preset_name) {
+                job.last_preset = Some(preset_name.to_string());
                 preset.last_used_at = Some(now);
-                return self.save_presets();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(err) = self.save_presets() {
+                self.jobs = prev_jobs;
+                return Err(err);
             }
         }
         Ok(())
@@ -335,6 +335,7 @@ impl PresetStore {
 
     pub fn delete_preset(&mut self, identity: &JobPresetIdentity, preset_name: &str) -> Result<bool> {
         let name = preset_name.trim();
+        let prev_jobs = self.jobs.clone();
         if let Some(job) = self.jobs.iter_mut().find(|job| Self::matches_job(job, identity)) {
             let before_len = job.presets.len();
             job.presets.retain(|preset| preset.name != name);
@@ -354,7 +355,10 @@ impl PresetStore {
                     })
                     .map(|preset| preset.name.clone());
             }
-            self.save_presets()?;
+            if let Err(err) = self.save_presets() {
+                self.jobs = prev_jobs;
+                return Err(err);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -367,6 +371,7 @@ impl PresetStore {
             anyhow::bail!("Preset name cannot be empty");
         }
 
+        let prev_jobs = self.jobs.clone();
         if let Some(job) = self.jobs.iter_mut().find(|job| Self::matches_job(job, identity)) {
             if old_name != new_name && job.presets.iter().any(|preset| preset.name == new_name) {
                 anyhow::bail!("Preset already exists");
@@ -378,7 +383,10 @@ impl PresetStore {
                 if job.last_preset.as_deref() == Some(old_name) {
                     job.last_preset = Some(new_name.to_string());
                 }
-                self.save_presets()?;
+                if let Err(err) = self.save_presets() {
+                    self.jobs = prev_jobs;
+                    return Err(err);
+                }
                 return Ok(true);
             }
         }
@@ -391,6 +399,7 @@ impl PresetStore {
     {
         let set: HashSet<&str> = existing_projects.iter().map(|p| p.as_ref()).collect();
         let input_url = utils::simplify_url(service_url);
+        let prev_jobs = self.jobs.clone();
         let mut removed_names = Vec::new();
 
         self.jobs.retain(|job| {
@@ -403,7 +412,10 @@ impl PresetStore {
         });
 
         if !removed_names.is_empty() {
-            self.save_presets()?;
+            if let Err(err) = self.save_presets() {
+                self.jobs = prev_jobs;
+                return Err(err);
+            }
         }
         Ok(removed_names)
     }

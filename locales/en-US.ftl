@@ -88,7 +88,9 @@ delete-preset-confirm = Delete preset "{$name}"?
 no-parameter-presets = No parameter presets
 params-changed-warning = The build parameters have changed
 update-history-failed = Failed to update history: {$error}
+load-history-warning = Warning: failed to load build history ({$error}); history is disabled for this run to protect existing data
 update-preset-failed = Failed to update parameter preset: {$error}
+load-presets-failed = Failed to load parameter presets
 trigger-build-failed = Failed to trigger build
 
 git-bash-version-low = Detected low version of current terminal, please upgrade Git Bash to the latest version:

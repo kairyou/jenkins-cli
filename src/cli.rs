@@ -3,7 +3,10 @@ use colored::*;
 use dialoguer::{theme::ColorfulTheme, FuzzySelect};
 use regex::Regex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
+
+static HISTORY_LOAD_WARNED: AtomicBool = AtomicBool::new(false);
 
 // use crate::i18n::I18n;
 use crate::i18n::macros::t;
@@ -474,11 +477,27 @@ async fn menu(
     // println!("config.url: {}", config.url); // client.read().await.base_url
     let enable_history = jenkins_config.enable_history.unwrap_or(true);
     let mut history = if enable_history {
-        Some(History::new().unwrap())
+        match History::new() {
+            Ok(history) => Some(history),
+            Err(e) => {
+                if !HISTORY_LOAD_WARNED.swap(true, Ordering::SeqCst) {
+                    eprintln!("{}", t!("load-history-warning", "error" => format!("{:#}", e)).yellow());
+                }
+                None
+            }
+        }
     } else {
         None
     };
-    let mut presets = PresetStore::new().unwrap();
+    let mut presets = match PresetStore::new() {
+        Ok(presets) => presets,
+        Err(e) => {
+            eprintln!("{}: {:#}", t!("load-presets-failed"), e);
+            CTRL_C.set_app_running(false);
+            prepare_terminal_for_exit();
+            std::process::exit(1);
+        }
+    };
 
     CTRL_C
         .set_ctx(std::sync::Arc::clone(&client), event_sender.clone())
@@ -602,6 +621,7 @@ async fn menu(
 
     notify_if_update_available(); // before trigger build
 
+    let mut history_recorded = false;
     if let Some(history) = history.as_mut() {
         let mut history_param = HistoryEntry {
             job_url: job_url.clone(),
@@ -613,6 +633,8 @@ async fn menu(
         };
         if let Err(e) = history.upsert_history(&mut history_param) {
             eprintln!("{}", t!("update-history-failed", "error" => e.to_string()));
+        } else {
+            history_recorded = true;
         }
     }
 
@@ -660,18 +682,20 @@ async fn menu(
         Ok(_) => {
             CTRL_C.finish_polling();
             // stop loop
-            if let Some(history) = history.as_mut() {
-                if let Err(e) = history.update_field(
-                    &HistoryEntry {
-                        name: job.name.clone(),
-                        job_url: job_url.clone(),
-                        ..Default::default()
-                    },
-                    |entry| {
-                        entry.completed_at = Some(current_timestamp());
-                    },
-                ) {
-                    eprintln!("Failed to update completed_at: {}", e);
+            if history_recorded {
+                if let Some(history) = history.as_mut() {
+                    if let Err(e) = history.update_field(
+                        &HistoryEntry {
+                            name: job.name.clone(),
+                            job_url: job_url.clone(),
+                            ..Default::default()
+                        },
+                        |entry| {
+                            entry.completed_at = Some(current_timestamp());
+                        },
+                    ) {
+                        eprintln!("Failed to update completed_at: {}", e);
+                    }
                 }
             }
         }

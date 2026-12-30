@@ -88,7 +88,9 @@ delete-preset-confirm = 删除预设 "{$name}"?
 no-parameter-presets = 暂无参数预设
 params-changed-warning = 构建参数配置已变更
 update-history-failed = 更新历史记录失败: {$error}
+load-history-warning = 警告: 加载历史记录失败 ({$error}); 本次运行已禁用历史读写以保护原文件
 update-preset-failed = 更新参数预设失败: {$error}
+load-presets-failed = 加载参数预设失败
 trigger-build-failed = 触发构建失败
 
 git-bash-version-low = 检测到当前终端版本过低, 请升级 Git Bash 到最新版本:
