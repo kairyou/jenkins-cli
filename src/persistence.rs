@@ -17,8 +17,14 @@ struct ResolvedTarget {
 }
 
 #[derive(Debug)]
-struct WriteOutcome {
-    parent_sync_error: Option<io::Error>,
+pub(crate) struct WriteOutcome {
+    pub(crate) parent_sync_error: Option<io::Error>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CreateResult {
+    pub(crate) outcome: CreateOutcome,
+    pub(crate) parent_sync_error: Option<io::Error>,
 }
 
 /// Ensure a private directory exists (mode `0700` when newly created on Unix).
@@ -111,8 +117,28 @@ pub(crate) fn format_toml_parse_error(path: &Path, original_content: &str, err: 
 /// Atomically create a new sensitive file only if no entry exists at `path` (non-overwriting).
 /// Uses a same-directory `0600` temp file, flushes & fsyncs before `persist_noclobber`.
 pub(crate) fn create_file_if_absent(path: &Path, content: &[u8]) -> Result<CreateOutcome> {
+    let result = create_file_if_absent_with_outcome(path, content)?;
+    if let Some(err) = result.parent_sync_error {
+        log_parent_sync_warning(parent_dir(path), &err);
+    }
+    Ok(result.outcome)
+}
+
+/// Same as `create_file_if_absent`, returning any post-create parent directory sync error so
+/// migration flows can preserve recovery copies when durability is uncertain.
+pub(crate) fn create_file_if_absent_with_outcome(path: &Path, content: &[u8]) -> Result<CreateResult> {
+    create_file_if_absent_with_sync(path, content, sync_parent_dir)
+}
+
+fn create_file_if_absent_with_sync<F>(path: &Path, content: &[u8], sync_dir: F) -> Result<CreateResult>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
     if path_exists(path)? {
-        return Ok(CreateOutcome::AlreadyExists);
+        return Ok(CreateResult {
+            outcome: CreateOutcome::AlreadyExists,
+            parent_sync_error: None,
+        });
     }
 
     let parent = parent_dir(path);
@@ -123,12 +149,16 @@ pub(crate) fn create_file_if_absent(path: &Path, content: &[u8]) -> Result<Creat
 
     match tmp.persist_noclobber(path) {
         Ok(_file) => {
-            if let Err(err) = sync_parent_dir(parent) {
-                log_parent_sync_warning(parent, &err);
-            }
-            Ok(CreateOutcome::Created)
+            let parent_sync_error = sync_dir(parent).err();
+            Ok(CreateResult {
+                outcome: CreateOutcome::Created,
+                parent_sync_error,
+            })
         }
-        Err(persist_err) if persist_err.error.kind() == ErrorKind::AlreadyExists => Ok(CreateOutcome::AlreadyExists),
+        Err(persist_err) if persist_err.error.kind() == ErrorKind::AlreadyExists => Ok(CreateResult {
+            outcome: CreateOutcome::AlreadyExists,
+            parent_sync_error: None,
+        }),
         Err(persist_err) => Err(persist_err.error).with_context(|| format!("Failed to create file {}", path.display())),
     }
 }
@@ -143,11 +173,15 @@ pub(crate) fn create_file_if_absent(path: &Path, content: &[u8]) -> Result<Creat
 /// - Distinguishes post-replace parent directory sync failures so callers never roll back an
 ///   already-committed file replacement.
 pub(crate) fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
-    let outcome = atomic_write_file_with_sync(path, content, sync_parent_dir)?;
+    let outcome = atomic_write_file_with_outcome(path, content)?;
     if let Some(err) = outcome.parent_sync_error {
         log_parent_sync_warning(parent_dir(path), &err);
     }
     Ok(())
+}
+
+pub(crate) fn atomic_write_file_with_outcome(path: &Path, content: &[u8]) -> Result<WriteOutcome> {
+    atomic_write_file_with_sync(path, content, sync_parent_dir)
 }
 
 fn atomic_write_file_with_sync<F>(path: &Path, content: &[u8], sync_dir: F) -> Result<WriteOutcome>
