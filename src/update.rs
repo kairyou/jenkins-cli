@@ -1,5 +1,6 @@
-use crate::config::DATA_DIR;
+use crate::config::{DATA_DIR, DATA_DIR_NAME};
 use crate::i18n::macros::t;
+use crate::persistence::read_regular_file_to_string;
 use colored::*;
 use semver::Version;
 use std::env;
@@ -90,7 +91,7 @@ fn display_update_notification(version: &str) {
 }
 
 fn get_last_check_time(path: &std::path::Path) -> u64 {
-    fs::read_to_string(path)
+    read_regular_file_to_string(path)
         .ok()
         .and_then(|content| content.trim().parse().ok())
         .unwrap_or(0)
@@ -118,7 +119,8 @@ fn save_version_cache(version: &str) {
 }
 
 fn load_version_cache() -> Option<String> {
-    fs::read_to_string(DATA_DIR.join(VERSION_CACHE_FILE))
+    let path = dirs::home_dir()?.join(DATA_DIR_NAME).join(VERSION_CACHE_FILE);
+    read_regular_file_to_string(&path)
         .ok()
         .map(|content| content.trim().to_string())
         .filter(|content| !content.is_empty())

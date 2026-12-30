@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 use tempfile::tempdir;
 
 fn service(name: &str, url: &str) -> JenkinsConfig {
@@ -265,4 +266,124 @@ fn resolve_enable_history_follows_service_then_global_then_default_true() {
     assert!(!resolve_enable_history(&default_svc, Some(&global_false)));
     assert!(resolve_enable_history(&enabled_svc, Some(&global_false)));
     assert!(!resolve_enable_history(&disabled_svc, Some(&global_true)));
+}
+
+#[test]
+fn load_config_from_path_rejects_corrupt_type_error_and_failed_yaml_without_leaking_secrets() {
+    // 1. Corrupt TOML returns Err without echoing secret token/cookie.
+    {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE);
+        let broken = r#"[config]
+locale = "en-US"
+
+[[jenkins]]
+token = "very-secret-token"
+cookie = "jwt_token=very-secret-cookie"
+url = [unclosed
+"#;
+        fs::write(&config_path, broken).unwrap();
+        let err = load_config_from_path(&config_path).unwrap_err().to_string();
+        assert!(!err.contains("very-secret-token"), "error leaked token: {err}");
+        assert!(!err.contains("very-secret-cookie"), "error leaked cookie: {err}");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), broken);
+    }
+
+    // 2. Wrong field type in [config] or [[jenkins]] fails instead of silently falling back to default.
+    for invalid in [
+        "[config]\nenable_history = \"false\"\n",
+        "[config]\ntimeout = \"30\"\n",
+        "[[jenkins]]\nname = \"a\"\nurl = \"http://127.0.0.1\"\nincludes = \"not-an-array\"\n",
+    ] {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE);
+        fs::write(&config_path, invalid).unwrap();
+        assert!(
+            load_config_from_path(&config_path).is_err(),
+            "expected type error for:\n{invalid}"
+        );
+    }
+
+    // 3. Invalid legacy .jenkins.yaml fails without creating a blank .jenkins.toml.
+    {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE);
+        let yaml_path = config_path.with_extension("yaml");
+        let bad_yaml = "- name: [unterminated\n";
+        fs::write(&yaml_path, bad_yaml).unwrap();
+
+        assert!(load_config_from_path(&config_path).is_err());
+        assert!(
+            !config_path.exists(),
+            "must not create blank .jenkins.toml over failed YAML"
+        );
+        assert_eq!(fs::read_to_string(&yaml_path).unwrap(), bad_yaml);
+    }
+
+    // 4. Truly missing config creates default .jenkins.toml (0600 on Unix).
+    {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join(CONFIG_FILE);
+        let loaded = load_config_from_path(&config_path).unwrap();
+        assert!(config_path.exists());
+        assert_eq!(loaded.jenkins.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&config_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+}
+
+#[test]
+fn persist_cookie_updates_fails_cleanly_on_readonly_config_without_leaking_cookie() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join(CONFIG_FILE);
+    let original = r#"[[jenkins]]
+name = "primary"
+url = "http://127.0.0.1:8080/jenkins"
+user = "alice"
+cookie = "jwt_token=old-secret"
+"#;
+    fs::write(&config_path, original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&config_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&config_path, perms).unwrap();
+    }
+
+    let target = CookiePersistTarget {
+        index: 0,
+        url: "http://127.0.0.1:8080/jenkins".to_string(),
+        name: "primary".to_string(),
+        user: "alice".to_string(),
+        allowed_keys: Some(["jwt_token".to_string()].into_iter().collect()),
+    };
+    let err = persist_cookie_updates_in_file(
+        &config_path,
+        &target,
+        &[("jwt_token".to_string(), "fresh-secret-cookie".to_string())],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!err.contains("fresh-secret-cookie"), "error leaked cookie: {err}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = fs::metadata(&config_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&config_path, perms).unwrap();
+    }
 }

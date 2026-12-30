@@ -1,8 +1,9 @@
-use crate::config::DATA_DIR;
+use crate::config::{ensure_data_dir, validate_config_toml};
 use crate::constants::ParamType;
 use crate::i18n::macros::t;
 use crate::jenkins::history::HISTORY_FILE;
-use anyhow::{Context, Result};
+use crate::persistence::{create_file_if_absent, path_exists, read_regular_file_to_string, CreateOutcome};
+use anyhow::{anyhow, bail, Context, Result};
 use dirs::home_dir;
 use indexmap::IndexMap;
 use serde_json::json;
@@ -10,34 +11,44 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const CURRENT_HISTORY_VERSION: u32 = 1; // latest version
 
-fn parse_legacy_yaml<T: serde::de::DeserializeOwned>(content: &str) -> Result<T> {
+fn parse_legacy_yaml<T: serde::de::DeserializeOwned>(path: &Path, content: &str) -> Result<T> {
     // Match serde_yaml's scalar and merge-key handling for existing files.
     let options = serde_saphyr::options! {
         strict_booleans: true,
         merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
     };
-    Ok(serde_saphyr::from_str_with_options(content, options)?)
+    serde_saphyr::from_str_with_options(content, options).map_err(|_| {
+        anyhow!(
+            "Failed to parse legacy YAML {}: invalid YAML syntax or structure",
+            path.display()
+        )
+    })
 }
 
 /// Migrate config from yaml to toml
+#[allow(clippy::ptr_arg)]
 pub fn migrate_config_yaml_to_toml(config_path: &PathBuf) -> Result<()> {
     let yaml_path = config_path.with_extension("yaml");
-    if config_path.exists() {
+    if path_exists(config_path)? {
         return Ok(());
     }
-    if !yaml_path.exists() {
+    if !path_exists(&yaml_path)? {
         return Ok(());
     }
+    let bak_path = yaml_path.with_extension("yaml.bak");
+    if path_exists(&bak_path)? {
+        bail!(
+            "Legacy config backup {} already exists; refusing to overwrite existing backup",
+            bak_path.display()
+        );
+    }
 
-    let yml_content = fs::read_to_string(&yaml_path)?;
-    let configs: Vec<IndexMap<String, JsonValue>> = parse_legacy_yaml(&yml_content)?;
-
-    // let config = json!({ "jenkins": configs });
-    // let toml_content = format!("[config]\n# locale = \"en-US\"\n\n{}", toml::to_string_pretty(&config)?);
+    let yml_content = read_regular_file_to_string(&yaml_path)?;
+    let configs: Vec<IndexMap<String, JsonValue>> = parse_legacy_yaml(&yaml_path, &yml_content)?;
 
     let mut toml_content = String::from("[config]\n# locale = \"en-US\"\n\n");
     for config in configs {
@@ -49,30 +60,60 @@ pub fn migrate_config_yaml_to_toml(config_path: &PathBuf) -> Result<()> {
                     let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"");
                     toml_content.push_str(&format!("{} = \"{}\"\n", key, escaped));
                 }
+                JsonValue::Bool(b) => {
+                    toml_content.push_str(&format!("{} = {}\n", key, b));
+                }
                 JsonValue::Array(seq) => {
                     toml_content.push_str(&format!("{} = [", key));
                     for (i, item) in seq.iter().enumerate() {
                         if i > 0 {
                             toml_content.push_str(", ");
                         }
-                        if let Some(s) = item.as_str() {
-                            let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"");
-                            toml_content.push_str(&format!("\"{}\"", escaped));
-                        }
+                        let Some(s) = item.as_str() else {
+                            bail!(
+                                "Unsupported non-string array element in legacy config {}",
+                                yaml_path.display()
+                            );
+                        };
+                        let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"");
+                        toml_content.push_str(&format!("\"{}\"", escaped));
                     }
                     toml_content.push_str("]\n");
                 }
-                _ => {}
+                _ => {
+                    bail!("Unsupported field value in legacy config {}", yaml_path.display());
+                }
             }
         }
         toml_content.push('\n');
     }
 
-    // println!("migrate_config_yaml_to_toml:\n{}", toml_content);
-    fs::write(config_path, toml_content)?;
-    fs::rename(&yaml_path, yaml_path.with_extension("yaml.bak"))?;
+    // Validate generated TOML against the real `ConfigFile` schema before writing any files.
+    validate_config_toml(&yaml_path, &toml_content)?;
 
-    Ok(())
+    // Write backup without overwriting any existing `.yaml.bak`.
+    if create_file_if_absent(&bak_path, yml_content.as_bytes())? == CreateOutcome::AlreadyExists {
+        bail!(
+            "Legacy config backup {} already exists; refusing to overwrite existing backup",
+            bak_path.display()
+        );
+    }
+
+    // Create `.jenkins.toml` without overwriting any concurrently created file.
+    match create_file_if_absent(config_path, toml_content.as_bytes()) {
+        Ok(CreateOutcome::Created) => {
+            fs::remove_file(&yaml_path)?;
+            Ok(())
+        }
+        Ok(CreateOutcome::AlreadyExists) => {
+            let _ = fs::remove_file(&bak_path);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&bak_path);
+            Err(err)
+        }
+    }
 }
 
 /// Migrate history from yaml to toml (v0)
@@ -80,7 +121,7 @@ pub fn migrate_history_yaml_to_toml(yaml_path: &PathBuf, toml_path: &PathBuf) ->
     if yaml_path.exists() {
         let yaml_content = fs::read_to_string(yaml_path)?;
         // HistoryItem: job_url/name/display_name/user_params(key=value)/created_at/completed_at
-        let yaml_entries: Vec<JsonValue> = parse_legacy_yaml(&yaml_content)?;
+        let yaml_entries: Vec<JsonValue> = parse_legacy_yaml(yaml_path, &yaml_content)?;
 
         let entries: Vec<JsonValue> = yaml_entries
             .into_iter()
@@ -143,7 +184,7 @@ pub fn migrate_history_location(history_path: &PathBuf) -> Result<()> {
 
 /// Migrate history to the latest version
 pub fn migrate_history() -> Result<()> {
-    let history_path = DATA_DIR.join(HISTORY_FILE);
+    let history_path = ensure_data_dir()?.join(HISTORY_FILE);
     let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
     // v0: YAML => TOML
     let yaml_path = home_dir.join(".jenkins_history.yaml");

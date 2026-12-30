@@ -1,12 +1,9 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::*;
 use dialoguer::{theme::ColorfulTheme, FuzzySelect};
 use dirs::home_dir;
 use once_cell::sync::Lazy;
-use serde_json::json;
-use serde_json::Value as JsonValue;
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use toml_edit::{value, DocumentMut};
@@ -16,7 +13,10 @@ use crate::i18n::I18n;
 use crate::jenkins::cookie::CookieStore;
 use crate::migrations::migrate_config_yaml_to_toml;
 use crate::models::{Config, GlobalConfig, JenkinsConfig};
-use crate::persistence::{atomic_write_file, create_file_if_absent, read_regular_file_to_string};
+use crate::persistence::{
+    atomic_write_file, create_file_if_absent, ensure_private_dir, format_toml_parse_error, path_exists,
+    read_regular_file_to_string,
+};
 use crate::prompt;
 
 use crate::utils::{
@@ -137,14 +137,29 @@ pub static CONFIG: Lazy<Mutex<Config>> = Lazy::new(|| {
 
 pub static DATA_DIR: Lazy<PathBuf> = Lazy::new(|| {
     let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
-    let data_dir = home_dir.join(DATA_DIR_NAME);
-
-    if !data_dir.exists() {
-        fs::create_dir_all(&data_dir).expect(&t!("create-data-dir-failed"));
-    }
-
-    data_dir
+    home_dir.join(DATA_DIR_NAME)
 });
+
+pub(crate) fn ensure_data_dir() -> Result<PathBuf> {
+    let home_dir = home_dir().ok_or_else(|| anyhow::anyhow!(t!("get-home-dir-failed")))?;
+    let data_dir = home_dir.join(DATA_DIR_NAME);
+    ensure_private_dir(&data_dir)?;
+    Ok(data_dir)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    config: GlobalConfig,
+    #[serde(default)]
+    jenkins: Vec<JenkinsConfig>,
+}
+
+pub(crate) fn validate_config_toml(path: &Path, content: &str) -> Result<()> {
+    toml::from_str::<ConfigFile>(content)
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!(format_toml_parse_error(path, content, &err)))
+}
 
 pub async fn initialize_config(matches: &clap::ArgMatches) -> Result<(GlobalConfig, bool)> {
     let (global_config, service_step_enabled, _) = initialize_config_with_target(matches).await?;
@@ -154,15 +169,9 @@ pub async fn initialize_config(matches: &clap::ArgMatches) -> Result<(GlobalConf
 pub(crate) async fn initialize_config_with_target(
     matches: &clap::ArgMatches,
 ) -> Result<(GlobalConfig, bool, Option<CookiePersistTarget>)> {
-    let _ = DATA_DIR.as_path(); // auto create data dir
-
-    let file_config = load_config().expect(&t!("load-config-failed"));
-    let global_config = file_config["config"]
-        .as_object()
-        .map(|obj| serde_json::from_value(JsonValue::Object(obj.clone())).unwrap_or_default())
-        .unwrap_or_default();
-    let jenkins_configs: Vec<JenkinsConfig> =
-        serde_json::from_value(file_config["jenkins"].clone()).unwrap_or_default();
+    let file_config = load_config()?;
+    let global_config = file_config.config;
+    let jenkins_configs = file_config.jenkins;
 
     apply_global_settings(&global_config);
 
@@ -201,6 +210,8 @@ pub(crate) async fn initialize_config_with_target(
         println!("{}", t!("jenkins-login-instruction"));
         std::process::exit(1);
     }
+
+    ensure_data_dir()?;
 
     let (need_select, mut persist_target) = {
         let mut config = CONFIG.lock().await;
@@ -315,7 +326,7 @@ pub(crate) async fn select_jenkins_service_with_target() -> Result<Option<Cookie
 /// Persist cookie for matched Jenkins service in config file.
 /// Returns true if the cookie is already current or was written.
 pub fn persist_cookie_for_url(url: &str, cookie: &str) -> Result<bool> {
-    let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
+    let home_dir = home_dir().ok_or_else(|| anyhow::anyhow!(t!("get-home-dir-failed")))?;
     let config_path = home_dir.join(CONFIG_FILE);
     persist_cookie_by_url_in_file(&config_path, url, cookie)
 }
@@ -325,7 +336,7 @@ pub(crate) fn persist_cookie_updates_for_target(
     target: &CookiePersistTarget,
     allowed_updates: &[(String, String)],
 ) -> Result<bool> {
-    let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
+    let home_dir = home_dir().ok_or_else(|| anyhow::anyhow!(t!("get-home-dir-failed")))?;
     let config_path = home_dir.join(CONFIG_FILE);
     persist_cookie_updates_in_file(&config_path, target, allowed_updates)
 }
@@ -342,7 +353,7 @@ fn persist_cookie_updates_in_file(
     target: &CookiePersistTarget,
     allowed_updates: &[(String, String)],
 ) -> Result<bool> {
-    if allowed_updates.is_empty() || !config_path.exists() {
+    if allowed_updates.is_empty() || !path_exists(config_path)? {
         return Ok(false);
     }
     if crate::utils::debug_enabled() {
@@ -353,7 +364,7 @@ fn persist_cookie_updates_in_file(
         ));
     }
 
-    let content = fs::read_to_string(config_path)?;
+    let content = read_regular_file_to_string(config_path)?;
     let mut doc = match content.parse::<DocumentMut>() {
         Ok(doc) => doc,
         Err(_) => return Ok(false),
@@ -399,7 +410,7 @@ fn persist_cookie_updates_in_file(
 }
 
 fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &str) -> Result<bool> {
-    if !config_path.exists() {
+    if !path_exists(config_path)? {
         return Ok(false);
     }
     if crate::utils::debug_enabled() {
@@ -410,7 +421,7 @@ fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &
         ));
     }
 
-    let content = fs::read_to_string(config_path)?;
+    let content = read_regular_file_to_string(config_path)?;
     let mut doc = match content.parse::<DocumentMut>() {
         Ok(doc) => doc,
         Err(_) => return Ok(false),
@@ -453,12 +464,7 @@ fn apply_global_settings(global_config: &GlobalConfig) {
     // }
 }
 
-/// Load or create the Jenkins configuration file
-fn load_config() -> Result<JsonValue, Box<dyn std::error::Error>> {
-    let home_dir = home_dir().expect(&t!("get-home-dir-failed"));
-    let config_path = home_dir.join(CONFIG_FILE);
-    let _ = migrate_config_yaml_to_toml(&config_path);
-    let content = r#"[config]
+const DEFAULT_CONFIG_CONTENT: &str = r#"[config]
 # locale = "en-US"
 # enable_history = true
 # check_update = true
@@ -474,24 +480,33 @@ token = ""
 # excludes = []
 "#;
 
-    // Create default configuration file
-    if !config_path.exists() {
-        create_file_if_absent(&config_path, content.as_bytes())?;
+/// Load or create the Jenkins configuration file
+fn load_config() -> Result<ConfigFile> {
+    let home_dir = home_dir().ok_or_else(|| anyhow::anyhow!(t!("get-home-dir-failed")))?;
+    let config_path = home_dir.join(CONFIG_FILE);
+    load_config_from_path(&config_path)
+}
+
+fn load_config_from_path(config_path: &Path) -> Result<ConfigFile> {
+    if !path_exists(config_path)? {
+        let yaml_path = config_path.with_extension("yaml");
+        if path_exists(&yaml_path)? {
+            migrate_config_yaml_to_toml(&config_path.to_path_buf())
+                .with_context(|| format!("Failed to migrate legacy config {}", yaml_path.display()))?;
+        } else {
+            create_file_if_absent(config_path, DEFAULT_CONFIG_CONTENT.as_bytes())
+                .with_context(|| format!("{}: {}", t!("write-default-config-failed"), config_path.display()))?;
+        }
     }
 
     println!("{}: '{}'", t!("config-file"), config_path.display());
-    let content = read_regular_file_to_string(&config_path)?;
-    match toml::from_str::<JsonValue>(content.trim()) {
-        Ok(config) => Ok(config),
-        Err(_e) => {
-            // println!("Failed to parse config file: {}", _e);
-            // Err(anyhow::anyhow!(t!("parse-config-file-failed")).into())
-            Ok(json!({
-                "config": {},
-                "jenkins": []
-            }))
-        }
+    let content = read_regular_file_to_string(config_path)
+        .with_context(|| format!("{}: {}", t!("read-config-file-failed"), config_path.display()))?;
+    if content.trim().is_empty() {
+        return Ok(ConfigFile::default());
     }
+    toml::from_str::<ConfigFile>(&content)
+        .map_err(|err| anyhow::anyhow!(format_toml_parse_error(config_path, &content, &err)))
 }
 
 #[cfg(test)]

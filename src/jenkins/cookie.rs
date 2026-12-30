@@ -189,15 +189,10 @@ impl CookieStore {
                 // CLI override values; `persist_cookie_updates_for_target` skips no-op writes
                 // by comparing directly against the file's persisted cookie map.
                 let _persist_guard = self.persisted.lock().unwrap();
-                let persisted_result =
-                    crate::config::persist_cookie_updates_for_target(target, &allowed_updates).unwrap_or(false);
-                if crate::utils::debug_enabled() {
-                    if persisted_result {
-                        crate::utils::debug_line("[debug] cookie: persisted allowed updates to config entry");
-                    } else {
-                        crate::utils::debug_line("[debug] cookie: persist skipped");
-                    }
-                }
+                let _ = Self::handle_persist_result(
+                    crate::config::persist_cookie_updates_for_target(target, &allowed_updates),
+                    "persisted allowed updates to config entry",
+                );
             }
             PersistTarget::ByBaseUrl => {
                 // Persist only configured keys (e.g. jwt_token), avoid transient keys like JSESSIONID.
@@ -214,17 +209,35 @@ impl CookieStore {
                     return;
                 }
                 // Only write to config when the persisted subset actually changes.
-                let persisted_result = crate::config::persist_cookie_for_url(base_url, &subset).unwrap_or(false);
-                if persisted_result {
+                if Self::handle_persist_result(crate::config::persist_cookie_for_url(base_url, &subset), "persisted") {
                     *persisted_guard = Some(subset);
                 }
+            }
+        }
+    }
+
+    fn handle_persist_result(result: anyhow::Result<bool>, persisted_label: &str) -> bool {
+        match result {
+            Ok(true) => {
                 if crate::utils::debug_enabled() {
-                    if persisted_result {
-                        crate::utils::debug_line("[debug] cookie: persisted");
-                    } else {
-                        crate::utils::debug_line("[debug] cookie: persist skipped");
-                    }
+                    crate::utils::debug_line(&format!("[debug] cookie: {persisted_label}"));
                 }
+                true
+            }
+            Ok(false) => {
+                if crate::utils::debug_enabled() {
+                    crate::utils::debug_line("[debug] cookie: persist skipped");
+                }
+                false
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: failed to persist updated cookie to config file; keeping it in memory for this run."
+                );
+                if crate::utils::debug_enabled() {
+                    crate::utils::debug_line(&format!("[debug] cookie: persist failed: {err}"));
+                }
+                false
             }
         }
     }
