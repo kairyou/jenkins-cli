@@ -43,6 +43,13 @@ pub fn print_line(message: impl Display) {
     let _ = stdout.flush();
 }
 
+/// Print a complete CLI-owned stderr line using CRLF so raw-mode terminals return to column 0.
+pub fn print_stderr_line(message: impl Display) {
+    let mut stderr = io::stderr();
+    let _ = write!(stderr, "\r\x1b[2K{}\r\n", message);
+    let _ = stderr.flush();
+}
+
 /// Build a full-width section separator, similar to common CLI progress dividers.
 pub fn separator(label: &str) -> String {
     let cols = crossterm::terminal::size()

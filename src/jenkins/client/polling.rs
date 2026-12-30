@@ -15,6 +15,35 @@ use crate::utils::{
 };
 use crate::{spinner, terminal};
 
+const RETRY_WARNING_SUPPRESS_AT: u32 = 15;
+
+pub(super) fn should_emit_retry_warning(failures: u32) -> Option<bool> {
+    match failures {
+        1 | 5 => Some(false),
+        RETRY_WARNING_SUPPRESS_AT => Some(true),
+        _ => None,
+    }
+}
+
+fn emit_polling_warning(spinner: Option<&spinner::Spinner>, failures: u32, message: impl std::fmt::Display) {
+    let Some(is_final_before_suppress) = should_emit_retry_warning(failures) else {
+        return;
+    };
+    let rendered = if is_final_before_suppress {
+        format!("{message} (further repeated warnings suppressed until recovery)")
+    } else {
+        message.to_string()
+    };
+    let styled = rendered.yellow();
+    if let Some(sp) = spinner {
+        sp.suspend(|| {
+            terminal::print_stderr_line(&styled);
+        });
+    } else {
+        terminal::print_stderr_line(&styled);
+    }
+}
+
 impl JenkinsClient {
     /// Poll the queue item until it is executed and get the build URL
     /// e.g. http://jenkins_url/job/job_name/1/
@@ -37,9 +66,11 @@ impl JenkinsClient {
                         Ok(response) => response,
                         Err(error) => {
                             status_failures += 1;
-                            if status_failures == 1 || status_failures.is_multiple_of(5) {
-                                eprintln!("Queue status unavailable; retrying: {}", error);
-                            }
+                            emit_polling_warning(
+                                spinner.as_ref(),
+                                status_failures,
+                                format!("Queue status unavailable; retrying: {}", error),
+                            );
                             self.wait_for_retry_or_cancel(event_receiver, 1000).await?;
                             continue;
                         }
@@ -48,9 +79,11 @@ impl JenkinsClient {
                         Ok(queue_item) => queue_item,
                         Err(error) => {
                             status_failures += 1;
-                            if status_failures == 1 || status_failures.is_multiple_of(5) {
-                                eprintln!("Invalid queue response; retrying: {}", error);
-                            }
+                            emit_polling_warning(
+                                spinner.as_ref(),
+                                status_failures,
+                                format!("Invalid queue response; retrying: {}", error),
+                            );
                             self.wait_for_retry_or_cancel(event_receiver, 1000).await?;
                             continue;
                         }
@@ -162,11 +195,11 @@ impl JenkinsClient {
                         Ok(response) => response,
                         Err(error) => {
                             status_failures += 1;
-                            if status_failures == 1 || status_failures.is_multiple_of(5) {
-                                terminal::print_line(
-                                    format!("Build status unavailable; retrying: {}", error).yellow(),
-                                );
-                            }
+                            emit_polling_warning(
+                                spinner.as_ref(),
+                                status_failures,
+                                format!("Build status unavailable; retrying: {}", error),
+                            );
                             self.wait_for_retry_or_cancel(event_receiver, 1000).await?;
                             continue;
                         }
@@ -175,28 +208,26 @@ impl JenkinsClient {
                         Ok(build_info) => build_info,
                         Err(error) => {
                             status_failures += 1;
-                            if status_failures == 1 || status_failures.is_multiple_of(5) {
-                                terminal::print_line(
-                                    format!("Invalid build status response; retrying: {}", error).yellow(),
-                                );
-                            }
+                            emit_polling_warning(
+                                spinner.as_ref(),
+                                status_failures,
+                                format!("Invalid build status response; retrying: {}", error),
+                            );
                             self.wait_for_retry_or_cancel(event_receiver, 1000).await?;
                             continue;
                         }
                     };
                     let Some(building) = build_info["building"].as_bool() else {
                         status_failures += 1;
-                        if status_failures == 1 || status_failures.is_multiple_of(5) {
-                            terminal::print_line("Build status incomplete; retrying".yellow());
-                        }
+                        emit_polling_warning(spinner.as_ref(), status_failures, "Build status incomplete; retrying");
                         self.wait_for_retry_or_cancel(event_receiver, 1000).await?;
                         continue;
                     };
-                    status_failures = 0;
 
                     // Retrieve and print the incremental part of Jenkins console log
                     match self.get_jenkins_progressive_html(build_url, last_log_offset).await {
                         Ok((html, new_offset)) => {
+                            console_failures = 0;
                             let log = console_html::render_console_html(&html);
                             if should_follow_downstream {
                                 recent_console_html.push_str(&html);
@@ -233,26 +264,25 @@ impl JenkinsClient {
                         }
                         Err(e) => {
                             console_failures += 1;
-                            if console_failures == 1 || console_failures.is_multiple_of(5) {
-                                if let Some(sp) = spinner.as_ref() {
-                                    sp.suspend(|| {
-                                        println!("Console log unavailable; retrying: {}", e);
-                                    });
-                                } else {
-                                    println!("Console log unavailable; retrying: {}", e);
-                                }
-                            }
+                            emit_polling_warning(
+                                spinner.as_ref(),
+                                console_failures,
+                                format!("Console log unavailable; retrying: {}", e),
+                            );
                         }
                     }
 
                     if building {
+                        status_failures = 0;
                         self.wait_for_retry_or_cancel(event_receiver, 500).await?;
                     } else {
                         let Some(result) = build_info["result"].as_str() else {
                             status_failures += 1;
-                            if status_failures == 1 || status_failures.is_multiple_of(5) {
-                                terminal::print_line("Build result incomplete; retrying".yellow());
-                            }
+                            emit_polling_warning(
+                                spinner.as_ref(),
+                                status_failures,
+                                "Build result incomplete; retrying",
+                            );
                             self.wait_for_retry_or_cancel(event_receiver, 1000).await?;
                             continue;
                         };

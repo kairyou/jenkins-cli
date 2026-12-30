@@ -85,6 +85,32 @@ async fn sleep_within_deadline(deadline: Instant, delay_ms: u64) -> bool {
     deadline > Instant::now()
 }
 
+pub(super) fn format_target_for_debug(target: &Option<ActiveTarget>) -> String {
+    match target {
+        None => "None".to_string(),
+        Some(ActiveTarget::Queue(queue_id)) => format!("Queue({queue_id})"),
+        Some(ActiveTarget::Build(_)) => "Build".to_string(),
+    }
+}
+
+pub(super) fn format_state_for_debug(state: &TargetState) -> String {
+    match state {
+        TargetState::Queued { queue_id } => format!("Queued(queue_id={queue_id})"),
+        TargetState::Running { id } => format!("Running(id={id:?})"),
+        TargetState::Cancelled { id } => format!("Cancelled(id={id:?})"),
+        TargetState::Completed { id, result } => {
+            let safe_result = match result.as_deref() {
+                Some(r @ ("SUCCESS" | "FAILURE" | "UNSTABLE" | "NOT_BUILT" | "ABORTED")) => r,
+                Some(_) => "<other>",
+                None => "<none>",
+            };
+            format!("Completed(id={id:?}, result={safe_result})")
+        }
+        TargetState::NotFoundNoMatchingBuild => "NotFoundNoMatchingBuild".to_string(),
+        TargetState::Unknown => "Unknown".to_string(),
+    }
+}
+
 impl JenkinsClient {
     /// Inspect target snapshot with a short timeout to avoid hanging the cancel flow.
     async fn inspect_target_with_timeout(
@@ -177,7 +203,7 @@ impl JenkinsClient {
     where
         F: FnMut(u32),
     {
-        debug_cancel!("start target={:?}", target);
+        debug_cancel!("start target={}", format_target_for_debug(&target));
 
         if target.is_none() {
             debug_cancel!("no active target snapshot to cancel");
@@ -233,7 +259,7 @@ impl JenkinsClient {
                 }
             };
 
-            debug_cancel!("state={:?}", state);
+            debug_cancel!("state={}", format_state_for_debug(&state));
 
             match state {
                 TargetState::Cancelled { .. } => return CancelOutcome::Cancelled,
