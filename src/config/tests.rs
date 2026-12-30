@@ -237,3 +237,32 @@ cookie = "jwt_token=bob-fresh"
     assert_eq!(entries[0]["user"].as_str(), Some("bob"));
     assert_eq!(entries[0]["cookie"].as_str(), Some("jwt_token=bob-fresh"));
 }
+
+#[test]
+fn resolve_enable_history_follows_service_then_global_then_default_true() {
+    let default_svc = JenkinsConfig::default();
+    let enabled_svc = JenkinsConfig {
+        enable_history: Some(true),
+        ..Default::default()
+    };
+    let disabled_svc = JenkinsConfig {
+        enable_history: Some(false),
+        ..Default::default()
+    };
+    let global_none = GlobalConfig::default();
+    let global_true = GlobalConfig {
+        enable_history: Some(true),
+        ..Default::default()
+    };
+    let global_false = GlobalConfig {
+        enable_history: Some(false),
+        ..Default::default()
+    };
+
+    assert!(resolve_enable_history(&default_svc, None));
+    assert!(resolve_enable_history(&default_svc, Some(&global_none)));
+    assert!(resolve_enable_history(&default_svc, Some(&global_true)));
+    assert!(!resolve_enable_history(&default_svc, Some(&global_false)));
+    assert!(resolve_enable_history(&enabled_svc, Some(&global_false)));
+    assert!(!resolve_enable_history(&disabled_svc, Some(&global_true)));
+}

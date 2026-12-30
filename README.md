@@ -89,7 +89,7 @@ Available command line options:
 - `-c, --cookie <COOKIE>`: Jenkins auth cookie (e.g. jwt_token=...)
 - `--preset <PRESET>`: Use a saved parameter preset for the specified Jenkins job URL
 
-Parameter presets can be saved from the CLI for common build parameter sets. `history` still automatically records the most recent actual build parameters for each Job.
+Parameter presets can be saved from the CLI for common build parameter sets. When `enable_history` is enabled (default), `history` automatically records the most recent actual build parameters for each Job.
 
 Runtime data is stored in:
 
@@ -132,7 +132,7 @@ token = "your-api-token"
 
 - `config`: Global configuration section
   - `locale`: Set language (optional), default auto detect, e.g. "zh-CN", "en-US"
-  - `enable_history`: Remember last build parameters (optional), default true, set to false to disable
+  - `enable_history`: Remember last build parameters (optional), default `true`, set to `false` to disable. Applies to interactive menus and `-U`/`--url` (unless overridden per service). When disabled, `history.toml` is not created, migrated, read, or updated, while saved parameter presets (`presets.toml`) remain usable and track usage timestamps.
   - `check_update`: Automatically check for updates (optional), default true, set to false to disable
   - `timeout`: HTTP request timeout in seconds (optional), default 30
   - `follow_downstream`: Follow downstream builds triggered by the current build (optional), default false
@@ -143,7 +143,7 @@ token = "your-api-token"
   - `token`: Your Jenkins API token
   - `includes`: List of strings or regex patterns to include projects (optional)
   - `excludes`: List of strings or regex patterns to exclude projects (optional)
-  - `enable_history`: Remember build parameters (optional), overrides global setting if specified
+  - `enable_history`: Remember build parameters (optional), overrides `[config].enable_history` for this service (`service > [config] > true`)
   - `cookie`: Optional, Jenkins auth cookie (e.g. jwt_token=...). Sends a Cookie header when set.
   - `cookie_refresh`: Optional, cookie auto-update configuration (updates the `cookie` value)
     - `url`: Refresh endpoint URL
