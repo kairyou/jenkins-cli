@@ -16,6 +16,7 @@ use crate::i18n::I18n;
 use crate::jenkins::cookie::CookieStore;
 use crate::migrations::migrate_config_yaml_to_toml;
 use crate::models::{Config, GlobalConfig, JenkinsConfig};
+use crate::persistence::{atomic_write_file, create_file_if_absent, read_regular_file_to_string};
 use crate::prompt;
 
 use crate::utils::{
@@ -386,7 +387,8 @@ fn persist_cookie_updates_in_file(
 
     let merged = CookieStore::cookie_map_to_string(updated_map);
     table["cookie"] = value(merged);
-    fs::write(config_path, doc.to_string())?;
+    let rendered = doc.to_string();
+    atomic_write_file(config_path, rendered.as_bytes())?;
     if crate::utils::debug_enabled() {
         crate::utils::debug_line(&format!(
             "[debug] persist_cookie_updates: wrote allowed cookie updates for index={}",
@@ -432,7 +434,8 @@ fn persist_cookie_by_url_in_file(config_path: &Path, target_url: &str, cookie: &
     }
 
     if updated {
-        fs::write(config_path, doc.to_string())?;
+        let rendered = doc.to_string();
+        atomic_write_file(config_path, rendered.as_bytes())?;
         return Ok(true);
     }
 
@@ -473,11 +476,11 @@ token = ""
 
     // Create default configuration file
     if !config_path.exists() {
-        fs::write(&config_path, content).expect(&t!("write-default-config-failed"));
+        create_file_if_absent(&config_path, content.as_bytes())?;
     }
 
     println!("{}: '{}'", t!("config-file"), config_path.display());
-    let content = fs::read_to_string(&config_path).expect(&t!("read-config-file-failed"));
+    let content = read_regular_file_to_string(&config_path)?;
     match toml::from_str::<JsonValue>(content.trim()) {
         Ok(config) => Ok(config),
         Err(_e) => {
