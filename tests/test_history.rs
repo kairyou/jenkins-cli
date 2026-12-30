@@ -634,6 +634,22 @@ fn history_mutations_roll_back_in_memory_state_when_save_fails() {
 }
 
 #[test]
+fn migrate_history_yaml_refuses_to_overwrite_existing_target_file() {
+    let temp_dir = tempdir().unwrap();
+    let yaml_path = temp_dir.path().join(".jenkins_history.yaml");
+    let toml_path = temp_dir.path().join("history.toml");
+    let yaml_content = "- job_url: \"http://example.com/job/old\"\n  name: \"old\"\n";
+    let existing_toml =
+        "version = 1\n\n[[entries]]\njob_url = \"http://example.com/job/current\"\nname = \"current\"\n";
+    fs::write(&yaml_path, yaml_content).unwrap();
+    fs::write(&toml_path, existing_toml).unwrap();
+
+    assert!(migrate_history_yaml_to_toml(&yaml_path, &toml_path).is_err());
+    assert_eq!(fs::read_to_string(&yaml_path).unwrap(), yaml_content);
+    assert_eq!(fs::read_to_string(&toml_path).unwrap(), existing_toml);
+}
+
+#[test]
 fn migrate_to_v1_rejects_invalid_structures_and_preserves_existing_param_info() {
     for invalid in [
         serde_json::json!({ "entries": "oops" }),
@@ -661,4 +677,68 @@ fn migrate_to_v1_rejects_invalid_structures_and_preserves_existing_param_info() 
         already_v1["entries"][0]["params"]["BRANCH"]["value"].as_str(),
         Some("main")
     );
+}
+
+#[test]
+fn migrate_history_yaml_handles_params_only_and_rejects_invalid_shapes_without_deleting_source() {
+    // Valid YAML using `params` (without `user_params`) must preserve all parameters instead of dropping them.
+    let valid_dir = tempdir().unwrap();
+    let valid_yaml = valid_dir.path().join(".jenkins_history.yaml");
+    let valid_toml = valid_dir.path().join("history.toml");
+    fs::write(
+        &valid_yaml,
+        "- job_url: \"http://example.com/job/a\"\n  name: \"a\"\n  params:\n    BRANCH: \"master\"\n    API_TOKEN: \"secret\"\n",
+    )
+    .unwrap();
+    migrate_history_yaml_to_toml(&valid_yaml, &valid_toml).unwrap();
+    assert!(!valid_yaml.exists());
+    let mut json_val: serde_json::Value = toml::from_str(&fs::read_to_string(&valid_toml).unwrap()).unwrap();
+    migrate_to_v1(&mut json_val).unwrap();
+    assert_eq!(
+        json_val["entries"][0]["params"]["BRANCH"]["value"].as_str(),
+        Some("master")
+    );
+    assert_eq!(
+        json_val["entries"][0]["params"]["API_TOKEN"]["type"].as_str(),
+        Some("password")
+    );
+
+    for (label, bad_yaml) in [
+        (
+            "user_params_scalar",
+            "- job_url: \"http://example.com/job/a\"\n  name: \"a\"\n  user_params: \"wrong\"\n",
+        ),
+        (
+            "user_params_non_string_value",
+            "- job_url: \"http://example.com/job/a\"\n  name: \"a\"\n  user_params:\n    BRANCH: 123\n",
+        ),
+        (
+            "params_scalar",
+            "- job_url: \"http://example.com/job/a\"\n  name: \"a\"\n  params: \"wrong\"\n",
+        ),
+        (
+            "params_non_string_value",
+            "- job_url: \"http://example.com/job/a\"\n  name: \"a\"\n  params:\n    BRANCH: 123\n",
+        ),
+        (
+            "params_and_user_params_conflict",
+            "- job_url: \"http://example.com/job/a\"\n  name: \"a\"\n  user_params:\n    BRANCH: \"main\"\n  params:\n    BRANCH: \"dev\"\n",
+        ),
+    ] {
+        let temp_dir = tempdir().unwrap();
+        let yaml_path = temp_dir.path().join(".jenkins_history.yaml");
+        let toml_path = temp_dir.path().join("history.toml");
+        fs::write(&yaml_path, bad_yaml).unwrap();
+
+        assert!(
+            migrate_history_yaml_to_toml(&yaml_path, &toml_path).is_err(),
+            "[{label}] expected migration error"
+        );
+        assert!(!toml_path.exists(), "[{label}] must not create target history.toml");
+        assert_eq!(
+            fs::read_to_string(&yaml_path).unwrap(),
+            bad_yaml,
+            "[{label}] source YAML must remain intact"
+        );
+    }
 }
