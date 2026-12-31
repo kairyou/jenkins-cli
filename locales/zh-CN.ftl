@@ -28,6 +28,7 @@ build-already-completed = 构建已完成
 downstream-jobs-detected = 检测到下游 Job:
 downstream-build-not-found = 未找到下游 Job 的具体构建记录: {$name}
 downstream-build-lookup-failed = 查找下游构建失败 {$name}: {$error}
+downstream-upstream-identity-failed = 获取上游构建信息失败，已跳过下游跟踪: {$error}
 downstream-build-title = 下游构建
 following-downstream-build = 正在跟踪 {$name}
 

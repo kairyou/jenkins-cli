@@ -28,6 +28,7 @@ build-already-completed = Build already completed
 downstream-jobs-detected = Downstream jobs detected:
 downstream-build-not-found = Could not locate downstream build: {$name}
 downstream-build-lookup-failed = Failed to locate downstream build {$name}: {$error}
+downstream-upstream-identity-failed = Failed to identify upstream build; skipping downstream tracking: {$error}
 downstream-build-title = Downstream build
 following-downstream-build = Following {$name}
 
