@@ -108,6 +108,8 @@ When persisting updated cookies back to `~/.jenkins.toml`, the CLI coordinates w
 
 For troubleshooting, set `JENKINS_DEBUG=1` or `JENKINS_DEBUG=true` (`0`, `false`, empty, or unset disables it). Both normal HTTP error messages and debug logs emit only redacted metadata (such as HTTP status, error category, and counts/types) and do not print credentials, cookie values, URLs, custom header/parameter/cookie names, token lengths, or HTTP response bodies.
 
+Before prompting or triggering a build, the CLI strictly validates Jenkins job parameter metadata from `/config.xml` (falling back to `/api/json` only on HTTP 403). Malformed XML/JSON, HTML login pages, or corrupted parameter definitions abort before submitting a build or overwriting saved history and presets.
+
 ## Configuration
 
 Create a file named `.jenkins.toml` in your home directory with the following content:
