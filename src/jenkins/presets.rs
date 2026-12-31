@@ -402,6 +402,7 @@ pub async fn select_preset_action(preset: &ParameterPreset) -> Option<PresetBuil
     print_params(&preset.params);
     prompt_preset_action(&[
         ("y", t!("action-build-now"), PresetBuildAction::Build),
+        ("e", t!("preset-action-edit-once"), PresetBuildAction::Edit),
         (
             "u",
             t!("preset-action-edit-update-current"),

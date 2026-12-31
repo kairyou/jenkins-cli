@@ -72,6 +72,7 @@ parameter-preset-renamed = Renamed parameter preset: {$old} -> {$new}
 parameter-preset-overwrite = This will overwrite an existing parameter preset: {$name}
 preset-requires-job-url = --preset requires -U/--url to point to a Jenkins job URL
 preset-not-found = Parameter preset not found for this job: {$name}
+preset-action-edit-once = Edit and build once (without saving preset)
 preset-action-edit-update-current = Edit, update preset, then build
 preset-action-edit-save-as = Edit, save new preset, then build
 preset-action-save-as = Save as new preset and build

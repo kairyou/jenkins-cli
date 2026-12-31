@@ -114,3 +114,10 @@ pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
 pub fn basic_auth_header(user: &str, token: &str) -> String {
     format!("Basic {}", STANDARD.encode(format!("{user}:{token}")))
 }
+
+#[cfg(unix)]
+pub fn parse_form_body(body: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+    pairs.sort();
+    pairs
+}
