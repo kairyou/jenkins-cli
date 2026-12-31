@@ -14,6 +14,7 @@ prompt-password = 请输入{$name} (按回车键使用默认值)
 prompt-select-branch = 请选择{$name}
 manual-input = [*] 手动输入
 polling-queue-item = 正在排队等待处理...
+poll-queue-item-failed = 轮询构建队列状态失败，构建可能已提交，请前往 Jenkins 检查
 
 cancel-build-prompt = 当前有正在执行的构建, 是否终止构建?
 cancelling-build = 正在终止构建...

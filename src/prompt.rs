@@ -430,8 +430,7 @@ pub fn handle_selection_opt<T>(result: Result<Option<T>, dialoguer::Error>) -> O
                 crate::utils::debug_line("[debug] prompt: interrupted (selection)");
                 return None; // Ctrl+C pressed - go back
             }
-            eprintln!("Selection error: {}", e);
-            std::process::exit(1);
+            crate::interrupts::exit_with_error(format!("Selection error: {}", e));
         }
     }
 }
@@ -445,8 +444,7 @@ pub fn handle_confirm(result: Result<bool, dialoguer::Error>) -> Option<bool> {
                 crate::utils::debug_line("[debug] prompt: interrupted (confirm)");
                 return None; // Ctrl+C pressed - go back
             }
-            eprintln!("Confirmation error: {}", e);
-            std::process::exit(1);
+            crate::interrupts::exit_with_error(format!("Confirmation error: {}", e));
         }
     }
 }
@@ -460,8 +458,7 @@ pub fn handle_confirm_opt(result: Result<Option<bool>, dialoguer::Error>) -> Opt
                 crate::utils::debug_line("[debug] prompt: interrupted (confirm)");
                 return None; // Ctrl+C pressed - go back
             }
-            eprintln!("Confirmation error: {}", e);
-            std::process::exit(1);
+            crate::interrupts::exit_with_error(format!("Confirmation error: {}", e));
         }
     }
 }
@@ -484,8 +481,7 @@ pub fn handle_input(result: Result<String, dialoguer::Error>) -> Option<String> 
             }
             #[cfg(windows)]
             INPUT_INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
-            eprintln!("Input error: {}", e);
-            std::process::exit(1);
+            crate::interrupts::exit_with_error(format!("Input error: {}", e));
         }
     }
 }

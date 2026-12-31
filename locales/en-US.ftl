@@ -14,6 +14,7 @@ prompt-password = Enter {$name} (press Enter to use default)
 prompt-select-branch = Select {$name}
 manual-input = [*] Manual input
 polling-queue-item = Task is in queue, please wait...
+poll-queue-item-failed = Failed to poll build queue status. Check Jenkins in case the build was already submitted.
 
 cancel-build-prompt = There is a build in progress. Do you want to cancel it?
 cancelling-build = Cancelling the build...
