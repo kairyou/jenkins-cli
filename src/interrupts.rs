@@ -187,6 +187,21 @@ macro_rules! debug_ctrlc {
     };
 }
 
+/// Stop background terminal listeners, clear any active spinner, and restore terminal state
+/// without acquiring terminal-input or async locks.
+fn cleanup_for_exit() {
+    CTRL_C.set_app_running(false);
+    spinner::clear_active_spinner();
+    prepare_terminal_for_exit();
+}
+
+/// Clean up terminal/background state, print an error message once to stderr, and exit with status 1.
+pub(crate) fn exit_with_error(message: impl std::fmt::Display) -> ! {
+    cleanup_for_exit();
+    eprintln!("{message}");
+    std::process::exit(1);
+}
+
 fn force_exit() -> ! {
     spinner::clear_active_spinner();
     prepare_terminal_for_exit();

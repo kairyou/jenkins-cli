@@ -2,6 +2,7 @@ select-project-prompt = 请选择要发布的项目
 select-project-failed = 选择项目失败
 no-projects-available = 未找到可用项目
 get-projects-failed = 获取项目列表失败
+invalid-project-filter = 配置项 "{$field}" 第 {$index} 条正则表达式无效
 get-job-parameters-failed = 获取任务参数失败
 get-project-failed = 获取项目信息失败
 
