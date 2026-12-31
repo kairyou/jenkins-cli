@@ -7,6 +7,8 @@ mod history_and_presets_protection;
 #[cfg(unix)]
 mod history_concurrency;
 #[cfg(unix)]
+mod job_parameters;
+#[cfg(unix)]
 mod persistence_reliability;
 #[cfg(unix)]
 mod presets_concurrency;
