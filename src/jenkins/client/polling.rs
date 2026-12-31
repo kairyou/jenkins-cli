@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use colored::*;
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -297,9 +298,18 @@ impl JenkinsClient {
                         } else {
                             if let Some(sp) = spinner.take() {
                                 sp.finish_with_message(format!("Build result: {}", result.bold().red()));
+                                if std::io::stderr().is_terminal() {
+                                    finish_terminal_line();
+                                }
                             } else {
                                 println!("Build result: {}", result.bold().red());
                             }
+                            terminal::print_line(format!(
+                                "Log URL: {}",
+                                sanitize_url_for_display(&format_url(&format!("{}/consoleText", build_url)))
+                                    .underline()
+                                    .blue()
+                            ));
                             Err(anyhow!(result.red()))
                         };
                         if should_follow_downstream {
@@ -401,7 +411,15 @@ impl JenkinsClient {
         finish_terminal_line();
         let upstream_info = match upstream_info {
             Some(upstream) => upstream,
-            None => self.get_build_identity(upstream_build_url).await?,
+            None => match self.get_build_identity(upstream_build_url).await {
+                Ok(upstream) => upstream,
+                Err(e) => {
+                    terminal::print_stderr_line(
+                        t!("downstream-upstream-identity-failed", "error" => e.to_string()).yellow(),
+                    );
+                    return Err(e);
+                }
+            },
         };
         let mut located = prelocated_builds;
         let mut located_hrefs = located.iter().map(|build| build.job.key()).collect::<HashSet<String>>();

@@ -778,29 +778,8 @@ async fn menu(
                 }
             }
         }
-        Err(e) => {
+        Err(_) => {
             CTRL_C.finish_polling();
-            if matches!(e.downcast_ref::<PollEndReason>(), Some(PollEndReason::CancelledByUser)) {
-                return false;
-            }
-
-            // // get full build log
-            // flush_stdin();
-            // let proceed: bool = dialoguer::Confirm::new()
-            //     .with_prompt("Would you like to view the console log?")
-            //     .default(true)
-            //     .interact()
-            //     .unwrap();
-            // if proceed {
-            //     if let Err(log_err) = client_guard.get_jenkins_console_log(&build_url).await {
-            //     }
-            // }
-            println!(
-                "Log URL: {}",
-                sanitize_url_for_display(&format_url(&format!("{}/consoleText", build_url)))
-                    .underline()
-                    .blue(),
-            );
         }
     }
 
