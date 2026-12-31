@@ -264,11 +264,17 @@ pub async fn handle_ctrl_c(mut ctrlc_rx: mpsc::UnboundedReceiver<()>) {
     // Central Ctrl+C loop:
     // - Selection/idle phase: translate Ctrl+C into prompt back navigation when possible.
     // - Polling/cancelling phase: prompt for build cancellation and support force-exit.
+    let mut key_listener_open = true;
     loop {
         let source = tokio::select! {
             _ = signal::ctrl_c() => Some(CtrlCSource::Signal),
-            msg = ctrlc_rx.recv() => msg.map(|_| CtrlCSource::KeyListener),
-            _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => None,
+            msg = ctrlc_rx.recv(), if key_listener_open => match msg {
+                Some(()) => Some(CtrlCSource::KeyListener),
+                None => {
+                    key_listener_open = false;
+                    None
+                }
+            },
         };
 
         let Some(source) = source else {
