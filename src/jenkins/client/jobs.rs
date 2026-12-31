@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use super::url::extract_queue_item_id;
 use super::{ActiveTarget, JenkinsClient};
 use crate::constants::{DEFAULT_PARAM_VALUE, JENKINS_AUTO_BUILD_TYPES, JENKINS_BUILDABLE_TYPES, JENKINS_FOLDER_TYPE};
-use crate::jenkins::parameters::try_parse_job_parameters_from_xml_bytes;
-use crate::jenkins::{self, JenkinsJob, JenkinsJobParameter, JenkinsResponse, ParamInfo};
+use crate::jenkins::parameters::{try_parse_job_parameters_from_json_api, try_parse_job_parameters_from_xml_bytes};
+use crate::jenkins::{JenkinsJob, JenkinsJobParameter, JenkinsResponse, ParamInfo};
 use crate::utils::format_url;
 
 fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
@@ -114,10 +114,11 @@ impl JenkinsClient {
         let tree = "property[_class,parameterDefinitions[name,description,defaultParameterValue[value],choices,trim,credentialType,required,projectName,filter,_class,type]]";
         let api_url = format_url(&format!("{job_url}/api/json?tree={tree}"));
         let response = self.get_with_refresh(&api_url).await?;
+        if is_html_content_type(response.headers()) {
+            bail!("Unexpected HTML response instead of Jenkins job parameters JSON");
+        }
         let json_response: serde_json::Value = Self::read_response_json(response).await?;
-        // println!("json_response: {:?}", json_response);
-        let parameters = jenkins::parse_job_parameters_from_json(&json_response);
-        Ok(parameters)
+        try_parse_job_parameters_from_json_api(&json_response)
     }
 
     /// Triggers a build for a specific job on the Jenkins server.

@@ -1,5 +1,8 @@
+use serde_json::json;
+
 use super::{
-    parse_job_parameters_from_xml, try_parse_job_parameters_from_xml, try_parse_job_parameters_from_xml_bytes,
+    parse_job_parameters_from_json, parse_job_parameters_from_xml, try_parse_job_parameters_from_json,
+    try_parse_job_parameters_from_json_api, try_parse_job_parameters_from_xml, try_parse_job_parameters_from_xml_bytes,
 };
 use crate::constants::{ParamType, DEFAULT_PARAM_VALUE};
 
@@ -194,4 +197,135 @@ fn xml_rejects_malformed_containers_entities_nul_encoding_and_ambiguous_fields()
             "case {idx}: public wrapper must return empty"
         );
     }
+}
+
+#[test]
+fn json_api_requires_trusted_property_array_and_rejects_conflicts_and_error_objects() {
+    assert!(try_parse_job_parameters_from_json_api(&json!({"property": []}))
+        .unwrap()
+        .is_empty());
+    assert!(try_parse_job_parameters_from_json_api(
+        &json!({"_class": "hudson.model.FreeStyleProject", "property": [{}]})
+    )
+    .unwrap()
+    .is_empty());
+
+    let payload = json!({
+        "property": [
+            null,
+            { "_class": "com.other.OtherProperty", "parameterDefinitions": "ignored-other-property" },
+            {
+                "_class": "hudson.model.ParametersDefinitionProperty",
+                "parameterDefinitions": [
+                    {
+                        "_class": "hudson.model.FileParameterDefinition",
+                        "name": "SHARED",
+                        "type": "FileParameterDefinition"
+                    },
+                    {
+                        "_class": "hudson.model.StringParameterDefinition",
+                        "name": "SHARED",
+                        "description": null,
+                        "defaultParameterValue": null,
+                        "choices": null,
+                        "trim": null
+                    },
+                    {
+                        "_class": "hudson.model.PasswordParameterDefinition",
+                        "name": "PWD",
+                        "defaultParameterValue": null
+                    },
+                    {
+                        "_class": "hudson.model.ChoiceParameterDefinition",
+                        "name": "ENV",
+                        "choices": ["", "prod"]
+                    }
+                ]
+            }
+        ]
+    });
+    let params = try_parse_job_parameters_from_json_api(&payload).unwrap();
+    assert_eq!(params.len(), 3);
+    assert!(params[0].name == "SHARED");
+    assert!(params[0].param_type == Some(ParamType::String));
+    assert!(params[1].name == "PWD");
+    assert!(params[1].default_value.as_deref() == Some(DEFAULT_PARAM_VALUE));
+    assert!(params[2].choices.as_deref() == Some(&["".to_string(), "prod".to_string()][..]));
+
+    // Public API keeps `actions` + `property` mirror deduplication compatibility.
+    let with_actions = json!({
+        "actions": [{
+            "parameterDefinitions": [
+                { "_class": "hudson.model.StringParameterDefinition", "name": "BRANCH", "defaultParameterValue": { "value": "main" } }
+            ]
+        }],
+        "property": [{
+            "_class": "hudson.model.ParametersDefinitionProperty",
+            "parameterDefinitions": [
+                { "_class": "hudson.model.StringParameterDefinition", "name": "BRANCH", "defaultParameterValue": { "value": "main" } }
+            ]
+        }]
+    });
+    let public_params = try_parse_job_parameters_from_json(&with_actions).unwrap();
+    assert_eq!(public_params.len(), 1);
+    assert!(public_params[0].name == "BRANCH");
+
+    let api_invalid_cases = [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({"error": "SECRET_JSON_CANARY"}),
+        json!({"error": "SECRET_JSON_CANARY", "property": []}),
+        json!({"errors": ["SECRET_JSON_CANARY"], "property": []}),
+        json!({"exception": "SECRET_JSON_CANARY", "property": []}),
+        json!({"property": [{"error": "SECRET_JSON_CANARY"}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProper", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "name": "GIT_BRANCH"}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "name": "A", "error": "SECRET_JSON_CANARY"}]}]}),
+        json!({"_class": "hudson.model.FreeStyleProject"}),
+        json!({"actions": []}),
+        json!({"property": null}),
+        json!({"property": "bad"}),
+        json!({"property": [123]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty"}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": null}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": "bad"}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [null]}]}),
+        // Error/corrupt definition inside parameterDefinitions must not be skipped as unknown plugin
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"type": "error", "message": "SECRET_JSON_CANARY"}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"name": "NO_TYPE"}]}]}),
+        // Conflicting `_class` and `type` (especially String vs Password)
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.PasswordParameterDefinition", "type": "StringParameterDefinition", "name": "SECRET"}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "type": "PasswordParameterDefinition", "name": "SECRET"}]}]}),
+        // Non-Choice with non-empty choices
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "name": "A", "choices": ["x"]}]}]}),
+        // Duplicate supported names within same or across property entries
+        json!({"property": [
+            {"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "name": "CROSS_DUP"}]},
+            {"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.TextParameterDefinition", "name": "CROSS_DUP"}]}
+        ]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [
+            {"_class": "hudson.model.StringParameterDefinition", "name": "DUP"},
+            {"_class": "hudson.model.TextParameterDefinition", "name": "DUP"}
+        ]}]}),
+        // Empty name, invalid booleans, unusable Choice
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "name": "   "}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.StringParameterDefinition", "name": "A", "trim": "true"}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.BooleanParameterDefinition", "name": "FLAG", "defaultParameterValue": {"value": "maybe"}}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.ChoiceParameterDefinition", "name": "ENV", "choices": []}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.ChoiceParameterDefinition", "name": "ENV"}]}]}),
+        json!({"property": [{"_class": "hudson.model.ParametersDefinitionProperty", "parameterDefinitions": [{"_class": "hudson.model.ChoiceParameterDefinition", "name": "ENV", "choices": [null]}]}]}),
+    ];
+
+    for (idx, api_invalid) in api_invalid_cases.iter().enumerate() {
+        let err = try_parse_job_parameters_from_json_api(api_invalid)
+            .expect_err("expected JSON API rejection")
+            .to_string();
+        assert!(
+            !err.contains("SECRET_JSON_CANARY"),
+            "case {idx}: JSON error leaked canary"
+        );
+    }
+
+    assert!(parse_job_parameters_from_json(&json!({"error": "bad"})).is_empty());
+    assert!(parse_job_parameters_from_json(&json!({"property": "bad"})).is_empty());
 }

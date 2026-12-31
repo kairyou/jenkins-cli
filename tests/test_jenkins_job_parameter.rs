@@ -72,3 +72,25 @@ fn parse_parameters_from_json() {
     assert!(parameters.iter().all(|param| param.name != "RUN_BUILD"));
     assert!(parameters.iter().all(|param| param.name != "FILE_UPLOAD"));
 }
+
+#[test]
+fn public_parameter_parsers_return_empty_on_invalid_input_and_keep_actions_compat() {
+    assert!(parse_job_parameters_from_xml("").is_empty());
+    assert!(parse_job_parameters_from_xml("<html><body><meta>login</body></html>").is_empty());
+    assert!(parse_job_parameters_from_xml("<project><properties>").is_empty());
+    assert!(parse_job_parameters_from_json(&serde_json::json!({"error": "denied"})).is_empty());
+
+    let actions_only = serde_json::json!({
+        "actions": [{
+            "parameterDefinitions": [{
+                "_class": "hudson.model.StringParameterDefinition",
+                "name": "BRANCH",
+                "defaultParameterValue": { "value": "main" }
+            }]
+        }]
+    });
+    let parsed = parse_job_parameters_from_json(&actions_only);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "BRANCH");
+    assert_eq!(parsed[0].default_value.as_deref(), Some("main"));
+}
