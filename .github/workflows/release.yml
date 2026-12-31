@@ -355,11 +355,28 @@ jobs:
             exit 1
           }
 
-          existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" --jq '.object.sha' 2>/dev/null || true)"
-          if [ -n "${existing}" ]; then
-            object_type="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" --jq '.object.type')"
+          echo "Checking release tag ${RELEASE_TAG}..."
+          matching_refs="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${RELEASE_TAG}")"
+          matched_ref="$(jq -ser --arg ref "refs/tags/${RELEASE_TAG}" '
+            if length == 1 and (.[0] | type == "array") then
+              (.[0] | map(select(.ref == $ref))) |
+              if length == 0 then ""
+              elif length == 1 then
+                .[0].object |
+                select((.type | type == "string" and length > 0) and (.sha | type == "string" and length > 0)) |
+                "\(.type)\t\(.sha)"
+              else error("multiple exact refs matched " + $ref)
+              end
+            else error("expected a single JSON array from matching-refs")
+            end
+          ' <<< "${matching_refs}")"
+
+          if [ -n "${matched_ref}" ]; then
+            IFS=$'\t' read -r object_type existing <<< "${matched_ref}"
             if [ "${object_type}" = "tag" ]; then
-              peeled="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${existing}" --jq '.object.sha')"
+              tag_response="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${existing}")"
+              peeled="$(jq -ser 'if length == 1 then .[0].object.sha | strings else empty end' <<< "${tag_response}")"
+              : "${peeled:?missing peeled tag sha}"
             else
               peeled="${existing}"
             fi
@@ -371,16 +388,20 @@ jobs:
             exit 0
           fi
 
-          tag_object="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/tags" \
+          echo "Creating annotated tag object for ${RELEASE_TAG}..."
+          tag_response="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/tags" \
             -f tag="${RELEASE_TAG}" \
             -f message="Release jenkins version ${VERSION}" \
             -f object="${RELEASE_SHA}" \
-            -f type=commit \
-            --jq '.sha')"
+            -f type=commit)"
+          tag_object="$(jq -ser 'if length == 1 then .[0].sha | strings else empty end' <<< "${tag_response}")"
+          : "${tag_object:?missing tag object sha}"
 
+          echo "Creating tag reference refs/tags/${RELEASE_TAG}..."
           gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
             -f ref="refs/tags/${RELEASE_TAG}" \
-            -f sha="${tag_object}"
+            -f sha="${tag_object}" >/dev/null
+          echo "Created annotated tag ${RELEASE_TAG}."
 
   create-release:
     needs: [prepare-release, release-cross, release-windows, release-apple, publish-crate]
