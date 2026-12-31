@@ -5,12 +5,13 @@ mod xml;
 mod tests;
 
 use once_cell::sync::Lazy;
+use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 
 use crate::constants::{ParamType, DEFAULT_PARAM_VALUE};
 use crate::jenkins::JenkinsJobParameter;
 
-pub use json::parse_job_parameters_from_json;
+pub(crate) use json::{try_parse_job_parameters_from_json, try_parse_job_parameters_from_json_api};
 pub(crate) use xml::{try_parse_job_parameters_from_xml, try_parse_job_parameters_from_xml_bytes};
 
 static PARAMETER_DEFINITIONS: Lazy<HashMap<&'static [u8], ParamType>> = Lazy::new(|| {
@@ -70,4 +71,13 @@ fn is_java_fqcn(name: &str) -> bool {
 /// supported parameter definitions. Internal CLI paths use strict error-returning parsing instead.
 pub fn parse_job_parameters_from_xml(xml_data: &str) -> Vec<JenkinsJobParameter> {
     try_parse_job_parameters_from_xml(xml_data).unwrap_or_default()
+}
+
+/// Parse Jenkins job parameters from the remote API JSON response.
+///
+/// Supports both `property` and legacy `actions` parameter containers. Returns an empty `Vec` if
+/// the input is malformed or contains invalid supported parameter definitions. Internal CLI paths
+/// use strict error-returning parsing instead.
+pub fn parse_job_parameters_from_json(json_data: &JsonValue) -> Vec<JenkinsJobParameter> {
+    try_parse_job_parameters_from_json(json_data).unwrap_or_default()
 }

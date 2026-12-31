@@ -222,6 +222,48 @@ async fn get_job_parameters_rejects_html_malformed_xml_and_bad_utf8_without_json
 }
 
 #[tokio::test]
+async fn get_job_parameters_403_fallback_rejects_untrusted_or_corrupted_json_without_leaking() {
+    let expected_json_path = "/job/demo/api/json?tree=property[_class,parameterDefinitions[name,description,defaultParameterValue[value],choices,trim,credentialType,required,projectName,filter,_class,type]]";
+    let secret = "JSON_API_SECRET_中文";
+
+    for (idx, response) in [
+        MockResponse::ok(format!(r#"{{"error":"{secret}"}}"#)),
+        MockResponse::ok(format!(r#"{{"error":"{secret}","property":[]}}"#)),
+        MockResponse::ok(r#"{"_class":"hudson.model.FreeStyleProject"}"#),
+        MockResponse::ok(format!("<html><body>{secret}</body></html>"))
+            .with_header("Content-Type", "text/html; charset=utf-8"),
+        MockResponse::ok(format!(
+            r#"{{"property":[{{"_class":"hudson.model.ParametersDefinitionProperty","parameterDefinitions":[{{"_class":"hudson.model.ChoiceParameterDefinition","name":"{secret}","choices":[]}}]}}]}}"#
+        )),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let server = ScriptedJenkinsServer::start(vec![
+            ExpectedExchange::new(
+                "GET",
+                "/job/demo/config.xml",
+                MockResponse::status("403 Forbidden", "no read config permission"),
+            ),
+            ExpectedExchange::new("GET", expected_json_path, response),
+        ])
+        .await;
+
+        let mut client = JenkinsClient::new(server.url(), None, None, None, None);
+        let job_url = format!("{}/job/demo", server.url());
+        let err = format!(
+            "{:#}",
+            client
+                .get_job_parameters(&job_url)
+                .await
+                .expect_err("invalid JSON fallback must fail")
+        );
+        assert!(!err.contains(secret), "case {idx}: JSON fallback error leaked body");
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn trigger_build_sends_encoded_form_and_filters_default_param_value() {
     let server = ScriptedJenkinsServer::start(vec![ExpectedExchange::new(
         "POST",
