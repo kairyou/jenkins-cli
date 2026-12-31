@@ -7,6 +7,8 @@ mod history_and_presets_protection;
 #[cfg(unix)]
 mod history_concurrency;
 #[cfg(unix)]
+mod interrupts;
+#[cfg(unix)]
 mod job_parameters;
 #[cfg(unix)]
 mod persistence_reliability;
@@ -147,6 +149,11 @@ impl RunningCli {
             stderr_task,
             exited: false,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
     }
 
     async fn collect_output(&mut self, status: ExitStatus) -> CliOutput {

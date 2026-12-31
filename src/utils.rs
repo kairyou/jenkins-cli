@@ -211,44 +211,32 @@ pub fn flush_stdin() {
 }
 fn flush_stdin_impl() -> std::io::Result<()> {
     use std::io;
-    // set non-blocking mode
+
+    let stdin = io::stdin();
+
     #[cfg(unix)]
     {
-        use libc::{fcntl, F_GETFL, F_SETFL, O_NONBLOCK};
-        use std::{io::Read, os::unix::io::AsRawFd};
+        use std::os::unix::io::AsFd;
 
-        let stdin = io::stdin();
-        let mut handle = stdin.lock();
-
-        let fd = handle.as_raw_fd();
-        let flags = unsafe { fcntl(fd, F_GETFL) };
-        if flags == -1 {
-            return Err(io::Error::last_os_error());
-        }
-
-        if unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut buffer = [0; 1024];
-        while handle.read(&mut buffer).is_ok() {}
-
-        // restore original file descriptor flags
-        if unsafe { fcntl(fd, F_SETFL, flags) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        let handle = stdin.lock();
+        flush_unix_fd(handle.as_fd())
     }
 
     // Windows, use `FlushConsoleInputBuffer` to flush the input buffer
     #[cfg(windows)]
     {
+        use std::io::IsTerminal;
         use winapi::um::{
             handleapi::INVALID_HANDLE_VALUE, processenv::GetStdHandle, wincon::FlushConsoleInputBuffer, winnt::HANDLE,
         };
 
+        if !stdin.is_terminal() {
+            return Ok(());
+        }
+
         unsafe {
             let handle: HANDLE = GetStdHandle(winapi::um::winbase::STD_INPUT_HANDLE);
-            if handle == INVALID_HANDLE_VALUE {
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());
             }
 
@@ -256,8 +244,29 @@ fn flush_stdin_impl() -> std::io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
         }
+        Ok(())
     }
 
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = stdin;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn flush_unix_fd(fd: std::os::unix::io::BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::io::IsTerminal;
+    use std::os::unix::io::AsRawFd;
+
+    if !fd.is_terminal() {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a valid borrowed terminal descriptor; `tcflush` discards unread terminal
+    // input without mutating file status flags (`O_NONBLOCK`) or looping on EOF.
+    if unsafe { libc::tcflush(fd.as_raw_fd(), libc::TCIFLUSH) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -418,5 +427,23 @@ mod diagnostic_tests {
         );
         assert_eq!(sanitize_url_for_display("bearer:SECRET_TOKEN"), "<invalid-url>");
         assert_eq!(sanitize_url_for_display("   "), "<invalid-url>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_unix_fd_skips_non_tty_pipe_at_eof_without_consuming_data() {
+        use std::io::{IsTerminal, Read, Write};
+        use std::os::unix::io::AsFd;
+
+        let (mut reader, mut writer) = std::io::pipe().expect("create unix pipe");
+        writer.write_all(b"keep-me").expect("write to pipe");
+        drop(writer); // Signal EOF after payload so an EOF loop would hang forever.
+
+        assert!(!reader.as_fd().is_terminal(), "pipe reader must not be a terminal");
+        super::flush_unix_fd(reader.as_fd()).expect("non-tty fd should be skipped cleanly");
+
+        let mut payload = String::new();
+        reader.read_to_string(&mut payload).expect("read remaining pipe data");
+        assert_eq!(payload, "keep-me", "piped bytes must not be consumed");
     }
 }
