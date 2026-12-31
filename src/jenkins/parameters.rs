@@ -1,13 +1,17 @@
 mod json;
 mod xml;
 
+#[cfg(test)]
+mod tests;
+
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
 use crate::constants::{ParamType, DEFAULT_PARAM_VALUE};
+use crate::jenkins::JenkinsJobParameter;
 
 pub use json::parse_job_parameters_from_json;
-pub use xml::parse_job_parameters_from_xml;
+pub(crate) use xml::{try_parse_job_parameters_from_xml, try_parse_job_parameters_from_xml_bytes};
 
 static PARAMETER_DEFINITIONS: Lazy<HashMap<&'static [u8], ParamType>> = Lazy::new(|| {
     HashMap::from([
@@ -40,4 +44,30 @@ fn normalize_default_value(param_type: Option<&ParamType>, value: Option<String>
     } else {
         value
     }
+}
+
+fn is_java_fqcn(name: &str) -> bool {
+    let mut count = 0usize;
+    for seg in name.split('.') {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// Parse Jenkins job parameters from XML data.
+///
+/// Returns an empty `Vec` if the input is malformed, non-Jenkins XML, or contains invalid
+/// supported parameter definitions. Internal CLI paths use strict error-returning parsing instead.
+pub fn parse_job_parameters_from_xml(xml_data: &str) -> Vec<JenkinsJobParameter> {
+    try_parse_job_parameters_from_xml(xml_data).unwrap_or_default()
 }
