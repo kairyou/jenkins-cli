@@ -187,6 +187,41 @@ async fn get_job_parameters_falls_back_to_json_api_when_config_xml_returns_403()
 }
 
 #[tokio::test]
+async fn get_job_parameters_rejects_html_malformed_xml_and_bad_utf8_without_json_fallback() {
+    let body_secret = "CONFIG_XML_SECRET_中文";
+    let bad_utf8: Vec<u8> = [b"<project>".as_slice(), &[0xff, 0xfe], b"</project>"].concat();
+
+    for (idx, response) in [
+        MockResponse::ok(format!("<html><body>{body_secret}</body></html>"))
+            .with_header("Content-Type", "text/html; charset=utf-8"),
+        MockResponse::ok(format!("<error><message>{body_secret}</message></error>")),
+        MockResponse::ok("<project><properties>"),
+        MockResponse::ok(""),
+        MockResponse::ok_bytes(bad_utf8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Scripted server expects ONLY `/config.xml`; any fallback request to `/api/json` fails the test.
+        let server =
+            ScriptedJenkinsServer::start(vec![ExpectedExchange::new("GET", "/job/demo/config.xml", response)]).await;
+
+        let mut client = JenkinsClient::new(server.url(), None, None, None, None);
+        let job_url = format!("{}/job/demo", server.url());
+        let err = format!(
+            "{:#}",
+            client
+                .get_job_parameters(&job_url)
+                .await
+                .expect_err("invalid config.xml must fail")
+        );
+        assert!(!err.contains(body_secret), "case {idx}: XML error leaked body");
+        assert!(!err.contains("/config.xml"), "case {idx}: XML error leaked URL");
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn trigger_build_sends_encoded_form_and_filters_default_param_value() {
     let server = ScriptedJenkinsServer::start(vec![ExpectedExchange::new(
         "POST",

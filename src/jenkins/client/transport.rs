@@ -67,6 +67,10 @@ impl JenkinsClient {
         response.text().await.map_err(|err| Self::sanitize_reqwest_error(&err))
     }
 
+    pub(super) async fn read_response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>> {
+        response.bytes().await.map_err(|err| Self::sanitize_reqwest_error(&err))
+    }
+
     /// Builds the headers for the request.
     ///
     /// # Arguments

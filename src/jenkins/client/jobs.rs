@@ -1,12 +1,22 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
+use reqwest::header::CONTENT_TYPE;
 use reqwest::StatusCode;
 use std::collections::HashMap;
 
 use super::url::extract_queue_item_id;
 use super::{ActiveTarget, JenkinsClient};
 use crate::constants::{DEFAULT_PARAM_VALUE, JENKINS_AUTO_BUILD_TYPES, JENKINS_BUILDABLE_TYPES, JENKINS_FOLDER_TYPE};
+use crate::jenkins::parameters::try_parse_job_parameters_from_xml_bytes;
 use crate::jenkins::{self, JenkinsJob, JenkinsJobParameter, JenkinsResponse, ParamInfo};
 use crate::utils::format_url;
+
+fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/html") || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+}
 
 impl JenkinsClient {
     /// Retrieves the list of projects from the Jenkins server.
@@ -91,8 +101,11 @@ impl JenkinsClient {
             return self.fetch_job_parameters_from_api(job_url).await;
         }
         let response = Self::check_response_status(response)?;
-        let xml_response = Self::read_response_text(response).await?;
-        Ok(jenkins::parse_job_parameters_from_xml(&xml_response))
+        if is_html_content_type(response.headers()) {
+            bail!("Unexpected HTML response instead of Jenkins job config XML");
+        }
+        let xml_bytes = Self::read_response_bytes(response).await?;
+        try_parse_job_parameters_from_xml_bytes(xml_bytes.as_ref())
     }
 
     /// Fallback helper that reads parameter metadata via the Jenkins JSON API

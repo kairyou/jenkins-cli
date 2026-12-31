@@ -12,13 +12,22 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct MockResponse {
     pub status: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
     pub delay: Option<Duration>,
 }
 
 impl MockResponse {
     pub fn ok(body: impl Into<String>) -> Self {
         Self::status("200 OK", body)
+    }
+
+    pub fn ok_bytes(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: "200 OK".to_string(),
+            headers: Vec::new(),
+            body: bytes.into(),
+            delay: None,
+        }
     }
 
     pub fn console(body: impl Into<String>, text_size: usize) -> Self {
@@ -33,7 +42,7 @@ impl MockResponse {
         Self {
             status: status.into(),
             headers: Vec::new(),
-            body: body.into(),
+            body: body.into().into_bytes(),
             delay: None,
         }
     }
@@ -161,25 +170,27 @@ async fn write_http_response(stream: &mut TcpStream, response: &MockResponse) {
     if let Some(delay) = response.delay {
         tokio::time::sleep(delay).await;
     }
+    let body_bytes = response.body.as_slice();
     let has_content_length = response
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
-    let mut raw = if has_content_length {
+    let mut head = if has_content_length {
         format!("HTTP/1.1 {}\r\nConnection: close\r\n", response.status)
     } else {
         format!(
             "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             response.status,
-            response.body.len()
+            body_bytes.len()
         )
     };
     for (name, value) in &response.headers {
-        raw.push_str(&format!("{name}: {value}\r\n"));
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
-    raw.push_str("\r\n");
-    raw.push_str(&response.body);
-    let _ = stream.write_all(raw.as_bytes()).await;
+    head.push_str("\r\n");
+    let mut raw = head.into_bytes();
+    raw.extend_from_slice(body_bytes);
+    let _ = stream.write_all(&raw).await;
 }
 
 /// Interactive mock Jenkins HTTP server for tests that control request/response timing step by step.

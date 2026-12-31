@@ -78,7 +78,7 @@ pub(crate) fn prompt_job_parameters(
         // let fmt_choices = choices.as_ref().map_or("".to_string(), |c| {
         //     format!(" [可选值: {}]", c.join(", ").bold().green())
         // });
-        let (final_value, param_type) = if let Some(choices) = choices {
+        let (final_value, param_type) = if let Some(choices) = choices.filter(|c| !c.is_empty()) {
             let default_selection = default_choice_selection(&choices, &default_value);
             // Use Select to display the Choice list
             let selection =
