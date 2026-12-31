@@ -72,6 +72,7 @@ parameter-preset-renamed = 已重命名参数预设: {$old} -> {$new}
 parameter-preset-overwrite = 将覆盖已有参数预设: {$name}
 preset-requires-job-url = --preset 需要 -U/--url 指向具体 Jenkins Job 地址
 preset-not-found = 当前 Job 未找到参数预设: {$name}
+preset-action-edit-once = 临时修改后发布（不保存预设）
 preset-action-edit-update-current = 修改并更新预设后发布
 preset-action-edit-save-as = 修改并另存预设后发布
 preset-action-save-as = 另存为新预设并发布

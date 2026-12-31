@@ -1,9 +1,12 @@
 use std::fs;
 
+use crate::common::fixtures::{
+    BUILD_11_API_PATH, BUILD_11_SUCCESS_JSON, QUEUE_99_API_PATH, QUEUE_99_EXECUTABLE_11_JSON,
+};
 use crate::common::mock_jenkins::{CapturedRequest, MockJenkinsServer, MockResponse};
 use crate::pty::PtySession;
-use crate::shared::IsolatedHome;
-use crate::{assert_clean_exit_and_terminal_restored, projects_json, PTY_TEST_TIMEOUT};
+use crate::shared::{parse_form_body, IsolatedHome};
+use crate::{assert_clean_exit_and_terminal_restored, assert_terminal_restored, projects_json, PTY_TEST_TIMEOUT};
 
 fn build_history_toml(entries: &[(&str, &str, i64, Option<&str>)]) -> String {
     let mut out = String::from("version = 1\n");
@@ -318,4 +321,200 @@ token = "ci-token"
             assert_eq!(fs::read_to_string(&legacy_toml).unwrap(), legacy_toml_content);
         }
     }
+}
+
+#[tokio::test]
+async fn pty_preset_one_off_edit_cancel_and_build_preserves_preset_and_records_history() {
+    let home = IsolatedHome::new();
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let job_url = format!("{root}/job/example");
+
+    home.write_config(&format!(
+        r#"[config]
+locale = "en-US"
+check_update = false
+enable_history = true
+
+[[jenkins]]
+name = "primary"
+url = "{job_url}"
+user = "ci-user"
+token = "ci-token"
+"#
+    ));
+
+    let original_presets = format!(
+        r#"version = 2
+
+[[jobs]]
+service_url = "{root}"
+job_url = "{job_url}"
+job_name = "example"
+
+[[jobs.presets]]
+name = "release"
+created_at = 100
+updated_at = 150
+last_used_at = 200
+
+[jobs.presets.params]
+ENV = "staging"
+TAG = "v1.0"
+"#
+    );
+    home.write_presets(&original_presets);
+
+    let job_body = serde_json::json!({
+        "name": "example",
+        "displayName": "Example Job",
+        "url": format!("{job_url}/"),
+        "_class": "hudson.model.FreeStyleProject"
+    })
+    .to_string();
+    let params_xml = r#"<project><properties><hudson.model.ParametersDefinitionProperty><parameterDefinitions>
+        <hudson.model.StringParameterDefinition><name>ENV</name><defaultValue>dev</defaultValue></hudson.model.StringParameterDefinition>
+        <hudson.model.StringParameterDefinition><name>TAG</name><defaultValue>latest</defaultValue></hudson.model.StringParameterDefinition>
+    </parameterDefinitions></hudson.model.ParametersDefinitionProperty></properties></project>"#;
+
+    let mut handler = move |req: &CapturedRequest| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/job/example/api/json") => MockResponse::ok(job_body.clone()),
+        ("GET", "/job/example/config.xml") => MockResponse::ok(params_xml),
+        ("POST", "/job/example/buildWithParameters") => MockResponse::created("/queue/item/99/"),
+        ("GET", QUEUE_99_API_PATH) => MockResponse::ok(QUEUE_99_EXECUTABLE_11_JSON),
+        ("GET", BUILD_11_API_PATH) => MockResponse::ok(BUILD_11_SUCCESS_JSON),
+        ("GET", "/job/example/11/logText/progressiveHtml?start=0") => {
+            MockResponse::console("<div>One-off preset build ok</div>\n", 35)
+        }
+        _ => MockResponse::status(
+            "500 Internal Server Error",
+            format!("unexpected request: {}", req.request_line),
+        ),
+    };
+
+    let mut session = PtySession::spawn(&home, &[], &[], PTY_TEST_TIMEOUT);
+    session
+        .wait_for_prompt_ready(
+            "parameter source menu",
+            &["Select parameter source", "release (preset)"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session.send_bytes(b"\r").await;
+
+    let action_markers = [
+        "Parameter preset: release",
+        "Edit and build once (without saving preset)",
+        "y/e/u/s",
+    ];
+    session
+        .wait_for_prompt_ready("preset action menu", &action_markers, &mut server, &mut handler)
+        .await;
+
+    // Choose `e`, then cancel via Ctrl+C -> returns directly to preset action menu with no extra save prompt.
+    session.send_bytes(b"e\r").await;
+    session
+        .wait_for_prompt_ready(
+            "ENV input before cancel",
+            &["ENV", "staging"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session.send_bytes(b"\x03").await;
+    session
+        .wait_for_prompt_ready(
+            "preset action menu after edit cancel",
+            &action_markers,
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    let after_cancel = session.new_plain_output();
+    assert!(
+        !after_cancel.contains("Save as new preset") && !after_cancel.contains("Parameter preset name"),
+        "cancelling one-off edit must not show an extra save prompt:\n{after_cancel}"
+    );
+    assert!(
+        !session.recorded_requests().iter().any(|r| r.method == "POST"),
+        "cancelling one-off edit must not trigger a build"
+    );
+    assert_eq!(fs::read_to_string(home.presets_path()).unwrap(), original_presets);
+    assert!(
+        fs::read_to_string(home.data_dir().join("history.toml"))
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "cancelling one-off edit must leave history empty or absent"
+    );
+
+    // Choose `e` again, change ENV from `staging` to `hotfix`, keep preset TAG (`v1.0`), and submit without saving preset.
+    session.send_bytes(b"e\r").await;
+    session
+        .wait_for_prompt_ready(
+            "ENV input for one-off edit",
+            &["ENV", "staging"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session.send_bytes(b"\x7f\x7f\x7f\x7f\x7f\x7f\x7fhotfix\r").await;
+    session
+        .wait_for_prompt_ready(
+            "TAG input for one-off edit",
+            &["TAG", "v1.0"],
+            &mut server,
+            &mut handler,
+        )
+        .await;
+    session.send_bytes(b"\r").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert_terminal_restored(&exit);
+    assert!(
+        exit.plain_output.contains("One-off preset build ok"),
+        "output:\n{}",
+        exit.plain_output
+    );
+    assert!(
+        !exit.plain_output.contains("Saved parameter preset")
+            && !exit.plain_output.contains("Updated parameter preset"),
+        "one-off edit must not save or update preset:\n{}",
+        exit.plain_output
+    );
+
+    let mutating: Vec<_> = exit
+        .recorded
+        .iter()
+        .filter(|req| !matches!(req.method.as_str(), "GET" | "HEAD"))
+        .collect();
+    assert_eq!(mutating.len(), 1, "expected a single build POST: {:?}", mutating);
+    assert_eq!(
+        (mutating[0].method.as_str(), mutating[0].path.as_str()),
+        ("POST", "/job/example/buildWithParameters")
+    );
+    assert_eq!(
+        parse_form_body(&mutating[0].body),
+        vec![
+            ("ENV".to_string(), "hotfix".to_string()),
+            ("TAG".to_string(), "v1.0".to_string()),
+        ]
+    );
+
+    // Original preset (name, params, created_at, updated_at, last_used_at) must remain unchanged.
+    assert_eq!(fs::read_to_string(home.presets_path()).unwrap(), original_presets);
+
+    // Actual edited parameters must be recorded in history.toml with completed_at stamped.
+    let history_raw = fs::read_to_string(home.data_dir().join("history.toml")).expect("history.toml written");
+    let history_toml: toml::Value = toml::from_str(&history_raw).expect("valid history.toml");
+    let entries = history_toml["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1, "history.toml:\n{history_raw}");
+    assert_eq!(entries[0]["job_url"].as_str(), Some(format!("{job_url}/").as_str()));
+    assert_eq!(entries[0]["name"].as_str(), Some("example"));
+    assert_eq!(entries[0]["params"]["ENV"]["value"].as_str(), Some("hotfix"));
+    assert_eq!(entries[0]["params"]["TAG"]["value"].as_str(), Some("v1.0"));
+    assert!(entries[0]["created_at"].as_integer().unwrap_or(0) > 0);
+    assert!(entries[0]["completed_at"].as_integer().unwrap_or(0) > 0);
 }

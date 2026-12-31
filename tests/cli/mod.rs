@@ -24,7 +24,7 @@ mod shared;
 
 pub use shared::strip_ansi;
 #[cfg(unix)]
-pub use shared::{basic_auth_header, parse_cookie_header, IsolatedHome};
+pub use shared::{basic_auth_header, parse_cookie_header, parse_form_body, IsolatedHome};
 
 use std::path::Path;
 #[cfg(unix)]
@@ -378,11 +378,4 @@ pub(crate) fn assert_none_present(label: &str, text: &str, forbidden: &[&str]) {
             "{label} contained forbidden marker at index {index}"
         );
     }
-}
-
-#[cfg(unix)]
-pub fn parse_form_body(body: &str) -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
-    pairs.sort();
-    pairs
 }
