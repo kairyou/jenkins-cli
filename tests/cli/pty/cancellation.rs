@@ -20,6 +20,7 @@ const BUILD_11_IDENTITY_PATH: &str = "/job/example/11/api/json?tree=number,url";
 const BUILD_11_LOG_START_0: &str = "/job/example/11/logText/progressiveHtml?start=0";
 const BUILD_11_LOG_START_31: &str = "/job/example/11/logText/progressiveHtml?start=31";
 const BUILD_11_LOG_START_34: &str = "/job/example/11/logText/progressiveHtml?start=34";
+const BUILD_11_LOG_START_69: &str = "/job/example/11/logText/progressiveHtml?start=69";
 const CHILD_A_23_IDENTITY_PATH: &str = "/job/child-a/23/api/json?tree=number,url";
 const CHILD_A_23_API_PATH: &str = "/job/child-a/23/api/json";
 const CHILD_A_23_STOP_PATH: &str = "/job/child-a/23/stop";
@@ -203,8 +204,21 @@ where
     session.recorded_requests().len()
 }
 
-#[tokio::test]
-async fn pty_queue_ctrl_c_decline_resumes_polling_and_completes_build_without_cancelling() {
+fn assert_completed_example_history(home: &IsolatedHome) {
+    let history_raw =
+        std::fs::read_to_string(home.data_dir().join("history.toml")).expect("history.toml should be written");
+    let history_toml: toml::Value = toml::from_str(&history_raw).expect("valid history.toml");
+    let entries = history_toml["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1, "history.toml:\n{history_raw}");
+    assert_eq!(entries[0]["name"].as_str(), Some("example"));
+    assert!(entries[0]["created_at"].as_integer().unwrap_or(0) > 0);
+    assert!(
+        entries[0]["completed_at"].as_integer().unwrap_or(0) > 0,
+        "completed_at should be stamped after resumed build succeeds:\n{history_raw}"
+    );
+}
+
+async fn run_queue_ctrl_c_decline_and_complete(decline_input: &[u8]) {
     let mut server = MockJenkinsServer::start().await;
     let root = server.url().to_string();
     let (home, job_url, job_json) = setup_example_job_home(&root);
@@ -245,7 +259,7 @@ async fn pty_queue_ctrl_c_decline_resumes_polling_and_completes_build_without_ca
 
     // Decline cancellation -> polling resumes, promotes to build #11, streams logs, and succeeds.
     declined.store(true, Ordering::SeqCst);
-    session.send_bytes(b"n").await;
+    session.send_bytes(decline_input).await;
 
     let exit = session.wait_for_exit(&mut server, &mut handler).await;
     assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
@@ -288,18 +302,18 @@ async fn pty_queue_ctrl_c_decline_resumes_polling_and_completes_build_without_ca
         exit.plain_output
     );
 
-    let history_raw =
-        std::fs::read_to_string(home.data_dir().join("history.toml")).expect("history.toml should be written");
-    let history_toml: toml::Value = toml::from_str(&history_raw).expect("valid history.toml");
-    let entries = history_toml["entries"].as_array().expect("entries array");
-    assert_eq!(entries.len(), 1, "history.toml:\n{history_raw}");
-    assert_eq!(entries[0]["name"].as_str(), Some("example"));
-    assert!(entries[0]["created_at"].as_integer().unwrap_or(0) > 0);
-    assert!(
-        entries[0]["completed_at"].as_integer().unwrap_or(0) > 0,
-        "completed_at should be stamped after resumed build succeeds:\n{history_raw}"
-    );
+    assert_completed_example_history(&home);
     assert_terminal_restored(&exit);
+}
+
+#[tokio::test]
+async fn pty_queue_ctrl_c_decline_resumes_polling_and_completes_build_without_cancelling() {
+    run_queue_ctrl_c_decline_and_complete(b"n").await;
+}
+
+#[tokio::test]
+async fn pty_queue_ctrl_c_default_enter_resumes_polling_and_completes_build_without_cancelling() {
+    run_queue_ctrl_c_decline_and_complete(b"\r").await;
 }
 
 #[tokio::test]
@@ -433,6 +447,102 @@ async fn pty_running_build_ctrl_c_confirm_stops_only_own_build_and_restores_term
             ("GET", BUILD_11_API_PATH),
         ]
     );
+}
+
+#[tokio::test]
+async fn pty_running_build_ctrl_c_decline_resumes_polling_and_streams_incremental_log_to_success() {
+    let mut server = MockJenkinsServer::start().await;
+    let root = server.url().to_string();
+    let (home, job_url, job_json) = setup_example_job_home(&root);
+
+    let declined = Arc::new(AtomicBool::new(false));
+    let declined_for_mock = Arc::clone(&declined);
+    let mut resumed_logged = false;
+    let mut handler = move |req: &CapturedRequest| {
+        if let Some(resp) = mock_job_setup(req, &job_json, "/queue/item/99/") {
+            return resp;
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", QUEUE_99_API_PATH) => MockResponse::ok(QUEUE_99_EXECUTABLE_11_JSON),
+            ("GET", BUILD_11_API_PATH) => {
+                if resumed_logged {
+                    MockResponse::ok(BUILD_11_SUCCESS_JSON)
+                } else {
+                    MockResponse::ok(BUILD_11_RUNNING_JSON)
+                }
+            }
+            ("GET", BUILD_11_LOG_START_0) => MockResponse::console("<div>Build 11 streaming log</div>\n", 34),
+            ("GET", BUILD_11_LOG_START_34) => {
+                if declined_for_mock.load(Ordering::SeqCst) {
+                    resumed_logged = true;
+                    MockResponse::console("<div>Build 11 resumed step 2</div>\n", 69)
+                } else {
+                    MockResponse::console("", 34)
+                }
+            }
+            ("GET", BUILD_11_LOG_START_69) => MockResponse::console("<div>Build 11 final step</div>\n", 100),
+            _ => unexpected_request_response(req),
+        }
+    };
+
+    let mut session = spawn_example_release(&home, &job_url);
+    session
+        .wait_until("running build #11 active", &mut server, &mut handler, |s| {
+            s.new_plain_output().contains("Build 11 streaming log")
+                && count_requests(s.recorded_requests(), "GET", BUILD_11_LOG_START_0) >= 1
+                && s.is_raw_key_mode()
+        })
+        .await;
+
+    let decline_boundary =
+        trigger_ctrl_c_and_wait_confirm(&mut session, "build cancel confirm prompt", &mut server, &mut handler).await;
+
+    // Decline cancellation -> resumes from offset 34, streams new log after answering `n`, then succeeds.
+    declined.store(true, Ordering::SeqCst);
+    session.send_bytes(b"n").await;
+
+    let exit = session.wait_for_exit(&mut server, &mut handler).await;
+    assert_eq!(exit.status_code, Some(0), "output:\n{}", exit.plain_output);
+    assert_eq!(mutating_requests(&exit.recorded), vec![("POST", "/job/example/build")]);
+    assert_setup_and_allowed_polling(
+        &exit.recorded[..decline_boundary],
+        &[
+            ("GET", QUEUE_99_API_PATH),
+            ("GET", BUILD_11_API_PATH),
+            ("GET", BUILD_11_LOG_START_0),
+            ("GET", BUILD_11_LOG_START_34),
+        ],
+    );
+    assert_eq!(
+        request_pairs(&exit.recorded[decline_boundary..]),
+        vec![
+            ("GET", BUILD_11_API_PATH),
+            ("GET", BUILD_11_LOG_START_34),
+            ("GET", BUILD_11_API_PATH),
+            ("GET", BUILD_11_LOG_START_69),
+        ]
+    );
+
+    for expected in [
+        "Build 11 streaming log",
+        "Build 11 resumed step 2",
+        "Build 11 final step",
+        "Build result: SUCCESS",
+    ] {
+        assert!(
+            exit.plain_output.contains(expected),
+            "missing {expected:?} in output:\n{}",
+            exit.plain_output
+        );
+    }
+    assert!(
+        !exit.plain_output.contains("Build cancelled"),
+        "output:\n{}",
+        exit.plain_output
+    );
+
+    assert_completed_example_history(&home);
+    assert_terminal_restored(&exit);
 }
 
 #[tokio::test]
