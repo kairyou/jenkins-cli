@@ -1,4 +1,5 @@
-use super::{ProjectFilterCompileError, ProjectFilters};
+use super::{is_queue_poll_cancellation, ProjectFilterCompileError, ProjectFilters};
+use crate::jenkins::client::PollEndReason;
 use crate::jenkins::JenkinsJob;
 use crate::models::JenkinsConfig;
 
@@ -73,4 +74,21 @@ fn project_filters_reject_invalid_regex_without_leaking_pattern_or_engine_detail
     assert!(msg.contains("excludes"), "expected field name in error message");
     assert!(msg.contains('1'), "expected 1-based entry number in error message");
     assert!(!msg.contains('*'), "must not echo raw '*' pattern");
+}
+
+#[test]
+fn queue_poll_cancellation_classifier_distinguishes_cancellations_from_unexpected_errors() {
+    assert!(is_queue_poll_cancellation(&anyhow::Error::new(
+        PollEndReason::CancelledByUser
+    )));
+    assert!(is_queue_poll_cancellation(&anyhow::Error::new(
+        PollEndReason::QueueItemCancelled
+    )));
+    assert!(is_queue_poll_cancellation(
+        &anyhow::Error::new(PollEndReason::QueueItemCancelled).context("wrapped context")
+    ));
+    assert!(!is_queue_poll_cancellation(&anyhow::anyhow!("Invalid queue URL")));
+    assert!(!is_queue_poll_cancellation(&anyhow::anyhow!(
+        "Invalid Jenkins base URL"
+    )));
 }

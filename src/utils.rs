@@ -13,8 +13,7 @@ static PROTOCOL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^https?://").unwrap(
 
 /// Clears the terminal screen.
 pub fn clear_screen() {
-    execute!(stdout(), Clear(ClearType::All)).unwrap();
-    execute!(stdout(), cursor::MoveTo(0, 0)).unwrap(); // Move the cursor to the top-left corner
+    let _ = execute!(stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0));
 }
 
 /// Formats the URL

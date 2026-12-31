@@ -84,8 +84,7 @@ pub async fn run() {
         match config::initialize_config_with_target(&matches).await {
             Ok(result) => result,
             Err(e) => {
-                eprintln!("Failed to initialize configuration: {:#}", e);
-                std::process::exit(1);
+                exit_with_error(format!("Failed to initialize configuration: {:#}", e));
             }
         };
     let should_check_update = global_config.check_update.unwrap_or(true);
@@ -123,8 +122,7 @@ pub async fn run() {
             match config::select_jenkins_service_with_target().await {
                 Ok(target) => cookie_persist_target = target,
                 Err(e) => {
-                    eprintln!("Failed to select service: {}", e);
-                    std::process::exit(1);
+                    exit_with_error(format!("Failed to select service: {}", e));
                 }
             }
             continue;
@@ -201,6 +199,13 @@ impl ProjectFilters {
             })
             .collect()
     }
+}
+
+fn is_queue_poll_cancellation(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<PollEndReason>(),
+        Some(PollEndReason::CancelledByUser | PollEndReason::QueueItemCancelled)
+    )
 }
 
 fn handle_menu_back(steps: &mut StepTracker) -> Option<bool> {
@@ -565,10 +570,7 @@ async fn menu(
     let mut presets = match blocking_io_task(PresetStore::new).await {
         Ok(presets) => presets,
         Err(e) => {
-            eprintln!("{}: {:#}", t!("load-presets-failed"), e);
-            CTRL_C.set_app_running(false);
-            prepare_terminal_for_exit();
-            std::process::exit(1);
+            exit_with_error(format!("{}: {:#}", t!("load-presets-failed"), e));
         }
     };
 
@@ -624,10 +626,7 @@ async fn menu(
             match client_guard.get_job_parameters(&job_url).await {
                 Ok(params) => params,
                 Err(e) => {
-                    eprintln!("{}: {}", t!("get-job-parameters-failed"), e);
-                    CTRL_C.set_app_running(false);
-                    prepare_terminal_for_exit();
-                    std::process::exit(1);
+                    exit_with_error(format!("{}: {}", t!("get-job-parameters-failed"), e));
                 }
             }
         };
@@ -640,8 +639,7 @@ async fn menu(
                 match presets.find_preset(&preset_identity, preset_name) {
                     Some(preset) => ParameterSource::Preset(preset),
                     None => {
-                        eprintln!("{}", t!("preset-not-found", "name" => preset_name.to_string()));
-                        std::process::exit(1);
+                        exit_with_error(t!("preset-not-found", "name" => preset_name.to_string()));
                     }
                 }
             } else {
@@ -744,8 +742,7 @@ async fn menu(
         match client_guard.trigger_build(&job_url, user_params).await {
             Ok(location) => location,
             Err(e) => {
-                eprintln!("{}: {}", t!("trigger-build-failed"), e);
-                std::process::exit(1);
+                exit_with_error(format!("{}: {}", t!("trigger-build-failed"), e));
             }
         }
     };
@@ -760,13 +757,10 @@ async fn menu(
             }
             Err(e) => {
                 CTRL_C.finish_polling();
-                if matches!(
-                    e.downcast_ref::<PollEndReason>(),
-                    Some(PollEndReason::CancelledByUser | PollEndReason::QueueItemCancelled)
-                ) {
+                if is_queue_poll_cancellation(&e) {
                     return false;
                 }
-                panic!("Failed to poll queue item: {}", e);
+                exit_with_error(t!("poll-queue-item-failed"));
             }
         }
     };
