@@ -536,7 +536,7 @@ name = ""
 url = ""
 user = ""
 token = ""
-# includes = ["*"]
+# includes = []
 # excludes = []
 "#;
 

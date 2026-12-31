@@ -209,12 +209,17 @@ cookie_updates = { jwt_token = "body.json:data.token" }
 
 ### Project Filtering
 
-You can use `includes` or `excludes` to filter projects:
+You can configure `includes` or `excludes` under `[[jenkins]]` in `.jenkins.toml` to filter projects with regular expressions:
 
-- `includes: ["frontend", "backend", "^api-"]` # Include projects containing [frontend, backend, api-]
-- `excludes: ["test", "dev", ".*-deprecated$"]` # Exclude projects containing [test, dev, *-deprecated]
+```toml
+[[jenkins]]
+# Empty lists (`[]`) mean no filtering.
+# Use regex syntax such as `.*` instead of a bare glob `*`.
+includes = ["frontend", "backend", "^api-"] # Include projects matching frontend, backend, or starting with api-
+excludes = ["test", "dev", ".*-deprecated$"] # Exclude projects matching test, dev, or ending with -deprecated
+```
 
-Note: Regex patterns are case-sensitive unless specified otherwise (e.g., `(?i)` for case-insensitive matching). Filtering only affects the displayed project list and does not delete saved build history or parameter presets.
+Note: Regex patterns are case-sensitive unless specified otherwise (e.g., `(?i)` for case-insensitive matching). Filtering only affects the displayed project list and does not delete saved build history or parameter presets. Invalid regex patterns are validated only for the selected service when listing projects, so direct Job URLs (`-U`/`--url`) and other unselected services remain unaffected.
 
 ### Username and API Token
 

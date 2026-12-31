@@ -2,6 +2,7 @@ select-project-prompt = Select a project to deploy
 select-project-failed = Failed to select project
 no-projects-available = No available projects found
 get-projects-failed = Failed to get projects
+invalid-project-filter = Invalid regex pattern in "{$field}" (entry #{$index})
 get-job-parameters-failed = Failed to get job parameters
 get-project-failed = Failed to get project info
 

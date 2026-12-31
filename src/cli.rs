@@ -14,7 +14,7 @@ use crate::{
     config::{self, CookiePersistTarget, CONFIG},
     env_checks::check_unsupported_terminal,
     flow::{handle_back_and_route, RouteAction, StepTracker},
-    interrupts::{handle_ctrl_c, spawn_ctrl_c_key_listener, CtrlCPhase, CTRL_C},
+    interrupts::{exit_with_error, handle_ctrl_c, spawn_ctrl_c_key_listener, CtrlCPhase, CTRL_C},
     jenkins::{
         self,
         client::{JenkinsClient, PollEndReason},
@@ -143,33 +143,64 @@ pub async fn run() {
 
 // actions
 
-fn filter_projects(projects: Vec<jenkins::JenkinsJob>, config: &JenkinsConfig) -> Vec<jenkins::JenkinsJob> {
-    fn compile_patterns(patterns: Option<&Vec<String>>) -> Vec<Regex> {
-        patterns
-            .map(|patterns| {
-                patterns
-                    .iter()
-                    .map(|pattern| Regex::new(pattern).expect("Invalid regex"))
-                    .collect()
-            })
-            .unwrap_or_default()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProjectFilterCompileError {
+    field: &'static str,
+    index: usize,
+}
+
+impl ProjectFilterCompileError {
+    fn user_message(&self) -> String {
+        let index = (self.index + 1).to_string();
+        t!(
+            "invalid-project-filter",
+            "field" => self.field,
+            "index" => index.as_str()
+        )
+    }
+}
+
+struct ProjectFilters {
+    includes: Vec<Regex>,
+    excludes: Vec<Regex>,
+}
+
+impl ProjectFilters {
+    fn compile(config: &JenkinsConfig) -> Result<Self, ProjectFilterCompileError> {
+        let compile = |field: &'static str, patterns: &[String]| {
+            patterns
+                .iter()
+                .enumerate()
+                .map(|(index, pattern)| Regex::new(pattern).map_err(|_| ProjectFilterCompileError { field, index }))
+                .collect::<Result<Vec<_>, _>>()
+        };
+
+        Ok(Self {
+            includes: compile("includes", &config.includes)?,
+            excludes: compile("excludes", &config.excludes)?,
+        })
     }
 
-    let includes = compile_patterns(Some(&config.includes));
-    let excludes = compile_patterns(Some(&config.excludes));
+    fn filter(&self, projects: Vec<jenkins::JenkinsJob>) -> Vec<jenkins::JenkinsJob> {
+        projects
+            .into_iter()
+            .filter(|project| {
+                let display_name = &project.display_name;
+                let name = &project.name;
 
-    projects
-        .into_iter()
-        .filter(|project| {
-            let display_name = &project.display_name;
-            let name = &project.name;
-
-            let matches_include =
-                includes.is_empty() || includes.iter().any(|re| re.is_match(display_name) || re.is_match(name));
-            let matches_exclude = excludes.iter().any(|re| re.is_match(display_name) || re.is_match(name));
-            matches_include && !matches_exclude
-        })
-        .collect()
+                let matches_include = self.includes.is_empty()
+                    || self
+                        .includes
+                        .iter()
+                        .any(|re| re.is_match(display_name) || re.is_match(name));
+                let matches_exclude = self
+                    .excludes
+                    .iter()
+                    .any(|re| re.is_match(display_name) || re.is_match(name));
+                matches_include && !matches_exclude
+            })
+            .collect()
+    }
 }
 
 fn handle_menu_back(steps: &mut StepTracker) -> Option<bool> {
@@ -489,10 +520,17 @@ async fn menu(
     } else {
         jenkins_config.url.clone()
     };
-    if preset_arg.is_some() && !jenkins_config.url.contains("/job/") {
-        eprintln!("{}", t!("preset-requires-job-url"));
-        std::process::exit(1);
+    if preset_arg.is_some() && can_back_to_project {
+        exit_with_error(t!("preset-requires-job-url"));
     }
+    let project_filters = if can_back_to_project {
+        match ProjectFilters::compile(&jenkins_config) {
+            Ok(filters) => Some(filters),
+            Err(err) => exit_with_error(err.user_message()),
+        }
+    } else {
+        None
+    };
     // let mut client = JenkinsClient::new(&config.url, &auth);
     let (event_sender, mut event_receiver) = mpsc::channel::<Event>(100);
 
@@ -542,7 +580,7 @@ async fn menu(
     let (job, job_url, user_params, preset_identity, used_preset_snapshot) = 'project: loop {
         // Step 1: Select project
         steps.enter_project();
-        let job = match get_project(&client, &jenkins_config, history.as_ref()).await {
+        let job = match get_project(&client, &jenkins_config, history.as_ref(), project_filters.as_ref()).await {
             ProjectSelection::Selected(j) => j,
             ProjectSelection::Back => {
                 // Ctrl+C pressed
@@ -786,83 +824,84 @@ async fn get_project(
     client: &std::sync::Arc<tokio::sync::RwLock<JenkinsClient>>,
     jenkins_config: &JenkinsConfig,
     history: Option<&History>,
+    project_filters: Option<&ProjectFilters>,
 ) -> ProjectSelection {
-    if jenkins_config.url.contains("/job/") {
-        match client.read().await.get_project(&jenkins_config.url).await {
+    let Some(project_filters) = project_filters else {
+        return match client.read().await.get_project(&jenkins_config.url).await {
             Ok(job) => ProjectSelection::Selected(job),
             Err(e) => {
-                eprintln!("{}: {}", t!("get-project-failed"), e);
-                std::process::exit(1);
-            }
-        }
-    } else {
-        let projects: Vec<jenkins::JenkinsJob> = {
-            let client_guard = client.read().await;
-            match client_guard.get_projects().await {
-                Ok(projects) => projects,
-                Err(e) => {
-                    eprintln!("{}: {}", t!("get-projects-failed"), e);
-                    std::process::exit(1);
-                }
+                exit_with_error(format!("{}: {}", t!("get-project-failed"), e));
             }
         };
-        let mut projects = filter_projects(projects, jenkins_config);
-        if projects.is_empty() {
-            return ProjectSelection::Empty;
+    };
+
+    let projects: Vec<jenkins::JenkinsJob> = {
+        let client_guard = client.read().await;
+        match client_guard.get_projects().await {
+            Ok(projects) => projects,
+            Err(e) => {
+                exit_with_error(format!("{}: {}", t!("get-projects-failed"), e));
+            }
         }
+    };
+    let mut projects = project_filters.filter(projects);
+    if projects.is_empty() {
+        return ProjectSelection::Empty;
+    }
 
-        // Get recent histories among visible projects and reorder them to the front when enabled.
-        if let Some(history) = history {
-            let visible_names: std::collections::HashSet<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-            let mut seen_recent = std::collections::HashSet::new();
-            let recent_visible: Vec<&str> = history
-                .get_recent_histories(&jenkins_config.url, None)
-                .into_iter()
-                .map(|entry| entry.name.as_str())
-                .filter(|name| visible_names.contains(name) && seen_recent.insert(*name))
-                .take(5)
-                .collect();
+    // Get recent histories among visible projects and reorder them to the front when enabled.
+    if let Some(history) = history {
+        let visible_names: std::collections::HashSet<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        let mut seen_recent = std::collections::HashSet::new();
+        let recent_visible: Vec<&str> = history
+            .get_recent_histories(&jenkins_config.url, None)
+            .into_iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| visible_names.contains(name) && seen_recent.insert(*name))
+            .take(5)
+            .collect();
 
-            // Promote recent visible projects to the front
-            for name in recent_visible.into_iter().rev() {
-                if let Some(position) = projects.iter().position(|p| p.name == name) {
-                    if position > 0 {
-                        // Remove the project and insert it at the front
-                        let project = projects.remove(position);
-                        projects.insert(0, project);
-                    }
+        // Promote recent visible projects to the front
+        for name in recent_visible.into_iter().rev() {
+            if let Some(position) = projects.iter().position(|p| p.name == name) {
+                if position > 0 {
+                    // Remove the project and insert it at the front
+                    let project = projects.remove(position);
+                    projects.insert(0, project);
                 }
             }
         }
-        // println!("latest build: {}, {:?}", latest_index, latest_history);
+    }
+    // println!("latest build: {}, {:?}", latest_index, latest_history);
 
-        // Select project
-        let project_names: Vec<String> = projects
-            .iter()
-            .map(|p| format!("{} ({})", p.display_name, p.name))
-            .collect();
+    // Select project
+    let project_names: Vec<String> = projects
+        .iter()
+        .map(|p| format!("{} ({})", p.display_name, p.name))
+        .collect();
 
-        notify_if_update_available(); // before select project
+    notify_if_update_available(); // before select project
 
-        let selection =
-            prompt::handle_selection_opt(prompt::with_prompt_kind(prompt::PromptKind::FuzzySelectVim, || {
-                FuzzySelect::with_theme(&ColorfulTheme::default())
-                    .with_prompt(t!("select-project-prompt"))
-                    .items(&project_names)
-                    .default(0)
-                    // .report(false) // Display the selected project
-                    .vim_mode(true) // Esc, j|k
-                    .with_initial_text("")
-                    .interact_opt()
-            }));
+    let selection = prompt::handle_selection_opt(prompt::with_prompt_kind(prompt::PromptKind::FuzzySelectVim, || {
+        FuzzySelect::with_theme(&ColorfulTheme::default())
+            .with_prompt(t!("select-project-prompt"))
+            .items(&project_names)
+            .default(0)
+            // .report(false) // Display the selected project
+            .vim_mode(true) // Esc, j|k
+            .with_initial_text("")
+            .interact_opt()
+    }));
 
-        // Check if user pressed Ctrl+C
-        match selection {
-            Some(idx) => {
-                let job = projects.get(idx).expect(&t!("select-project-failed"));
-                ProjectSelection::Selected(job.clone())
-            }
-            None => ProjectSelection::Back, // Ctrl+C pressed - go back
+    // Check if user pressed Ctrl+C
+    match selection {
+        Some(idx) => {
+            let job = projects.get(idx).expect(&t!("select-project-failed"));
+            ProjectSelection::Selected(job.clone())
         }
+        None => ProjectSelection::Back, // Ctrl+C pressed - go back
     }
 }
+
+#[cfg(test)]
+mod tests;

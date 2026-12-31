@@ -208,12 +208,17 @@ cookie_updates = { jwt_token = "body.json:data.token" }
 
 ### 项目过滤
 
-可以使用 `includes` 或 `excludes` 来过滤项目：
+可以在 `.jenkins.toml` 的 `[[jenkins]]` 配置段下设置 `includes` 或 `excludes`，通过正则表达式过滤项目：
 
-- `includes: [ "frontend", "backend", "^api-" ]` # 包含含有 [frontend, backend, api-] 的项目
-- `excludes: [ "test", "dev", ".*-deprecated$" ]` # 排除含有 [test, dev, *-deprecated] 的项目
+```toml
+[[jenkins]]
+# 空列表（[]）表示不限制。
+# 请使用正则表达式语法（如 `.*`），不要写成通配符 `*`。
+includes = ["frontend", "backend", "^api-"] # 包含匹配 frontend、backend 或以 api- 开头的项目
+excludes = ["test", "dev", ".*-deprecated$"] # 排除匹配 test、dev 或以 -deprecated 结尾的项目
+```
 
-注意：正则表达式模式默认区分大小写，除非另有指定（例如，使用 `(?i)` 进行不区分大小写的匹配）。过滤仅影响展示的项目列表，不会自动删除已保存的历史记录或参数预设。
+注意：正则表达式模式默认区分大小写，除非另有指定（例如，使用 `(?i)` 进行不区分大小写的匹配）。过滤仅影响展示的项目列表，不会自动删除已保存的历史记录或参数预设。无效正则仅在当前选中服务需要拉取项目列表时校验并报错，不会影响直接指定 Job URL（`-U`/`--url`）或其他未选中的服务。
 
 ### 用户名和 API 令牌
 

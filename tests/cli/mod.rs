@@ -13,6 +13,8 @@ mod persistence_reliability;
 #[cfg(unix)]
 mod presets_concurrency;
 #[cfg(unix)]
+mod project_filters;
+#[cfg(unix)]
 mod service_match_and_cookie;
 mod shared;
 
@@ -326,6 +328,46 @@ check_update = false
 
     pub async fn run_cli(&self, args: &[&str], extra_env: &[(&str, &str)], max_wait: Duration) -> CliOutput {
         self.spawn_cli(args, extra_env).wait_within(max_wait).await
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn job_metadata_json(root: &str, name: &str) -> String {
+    serde_json::json!({
+        "name": name,
+        "displayName": format!("Job {name}"),
+        "url": format!("{root}/job/{name}/"),
+        "_class": "hudson.model.FreeStyleProject"
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+pub(crate) fn write_minimal_preset(home: &IsolatedHome, root: &str, job_name: &str) -> String {
+    let job_url = format!("{root}/job/{job_name}");
+    home.write_presets(&format!(
+        r#"version = 2
+
+[[jobs]]
+service_url = "{root}"
+job_url = "{job_url}"
+job_name = "{job_name}"
+
+[[jobs.presets]]
+name = "release"
+"#
+    ));
+    job_url
+}
+
+#[cfg(unix)]
+pub(crate) fn assert_none_present(label: &str, text: &str, forbidden: &[&str]) {
+    // Never echo canary values or full CLI output in failure messages.
+    for (index, needle) in forbidden.iter().enumerate() {
+        assert!(
+            !text.contains(needle),
+            "{label} contained forbidden marker at index {index}"
+        );
     }
 }
 
