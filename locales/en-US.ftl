@@ -47,6 +47,7 @@ write-default-config-failed = Failed to write default configuration file
 
 action-prompt = Select an action
 action-input = Enter {$keys} (Enter without input = {$default})
+action-input-no-default = Enter {$keys}
 action-back = Back
 action-cancel = Cancel
 action-invalid = Invalid input. Enter {$keys}
@@ -104,6 +105,7 @@ param-plan-removed = removed, not sent
 param-plan-not-sent = not sent
 param-plan-not-sent-default = not sent; Jenkins default
 confirm-empty-downgraded-param = Parameter {$name} is empty. Submit empty value?
+preset-all-removed-confirm = All saved parameters were removed in Jenkins. Trigger build with no parameters?
 preset-manage-all-removed = Jenkins currently defines no parameters; skipped editing to avoid clearing saved parameters.
 update-history-failed = Failed to update history: {$error}
 load-history-warning = Warning: failed to load build history ({$error}); history is disabled for this run to protect existing data

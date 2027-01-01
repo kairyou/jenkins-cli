@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
-use crate::jenkins::{plan_parameters, JenkinsJobParameter, ParamInfo};
+use crate::jenkins::{plan_parameters, JenkinsJobParameter, ParamInfo, ParameterPlan};
 use crate::prompt::{
     self,
     job_parameters::{prompt_job_parameters, prompt_job_parameters_for_plan},
@@ -346,6 +346,11 @@ fn print_param_line(key: String, value: String) {
     }
 }
 
+pub(crate) fn confirm_build_without_removed_params() -> bool {
+    println!();
+    confirm_action(t!("preset-all-removed-confirm")).unwrap_or(false)
+}
+
 pub async fn select_parameter_source(
     store: &PresetStore,
     identity: &JobPresetIdentity,
@@ -401,11 +406,8 @@ fn select_parameter_source_item(items: Vec<String>, sources: Vec<ParameterSource
     selection.map(|idx| sources[idx].clone())
 }
 
-pub async fn select_preset_action(preset: &ParameterPreset) -> Option<PresetBuildAction> {
-    println!("{}: {}", t!("parameter-preset").bold(), preset.name.bold().green());
-    println!();
-    print_params(&preset.params);
-    prompt_preset_action(&[
+fn preset_build_actions() -> [(&'static str, String, PresetBuildAction); 4] {
+    [
         ("y", t!("action-build-now"), PresetBuildAction::Build),
         ("e", t!("preset-action-edit-once"), PresetBuildAction::Edit),
         (
@@ -414,23 +416,72 @@ pub async fn select_preset_action(preset: &ParameterPreset) -> Option<PresetBuil
             PresetBuildAction::EditAndUpdate,
         ),
         ("s", t!("preset-action-edit-save-as"), PresetBuildAction::EditAndSaveAs),
-    ])
+    ]
+}
+
+fn last_build_actions(allow_direct: bool) -> Vec<(&'static str, String, PresetBuildAction)> {
+    if allow_direct {
+        vec![
+            ("y", t!("history-action-use-last"), PresetBuildAction::Build),
+            ("e", t!("history-action-edit-last"), PresetBuildAction::Edit),
+            ("r", t!("history-action-refill"), PresetBuildAction::Refill),
+            ("s", t!("preset-action-save-as"), PresetBuildAction::SaveAs),
+        ]
+    } else {
+        vec![
+            ("e", t!("history-action-edit-last"), PresetBuildAction::Edit),
+            ("r", t!("history-action-refill"), PresetBuildAction::Refill),
+        ]
+    }
+}
+
+pub async fn select_preset_action(preset: &ParameterPreset) -> Option<PresetBuildAction> {
+    println!("{}: {}", t!("parameter-preset").bold(), preset.name.bold().green());
+    println!();
+    print_params(&preset.params);
+    let actions = preset_build_actions();
+    prompt_preset_action(&actions, Some("y"))
+}
+
+pub(crate) async fn select_preset_action_for_plan(
+    preset: &ParameterPreset,
+    current_parameters: &[JenkinsJobParameter],
+    plan: &ParameterPlan,
+) -> Option<PresetBuildAction> {
+    println!("{}: {}", t!("parameter-preset").bold(), preset.name.bold().green());
+    println!();
+    print_parameter_plan(&preset.params, current_parameters, plan);
+    let actions = preset_build_actions();
+    let (visible, default_key) = if plan.has_blocking_issues() {
+        (&actions[1..], None)
+    } else if plan.has_non_blocking_changes() {
+        (&actions[..], None)
+    } else {
+        (&actions[..], Some("y"))
+    };
+    prompt_preset_action(visible, default_key)
 }
 
 pub async fn select_after_edit_action() -> Option<PresetBuildAction> {
-    prompt_preset_action(&[
-        ("y", t!("action-build-now"), PresetBuildAction::Build),
-        ("s", t!("preset-action-save-as"), PresetBuildAction::SaveAs),
-    ])
+    prompt_preset_action(
+        &[
+            ("y", t!("action-build-now"), PresetBuildAction::Build),
+            ("s", t!("preset-action-save-as"), PresetBuildAction::SaveAs),
+        ],
+        Some("y"),
+    )
 }
 
 pub async fn select_last_build_action() -> Option<PresetBuildAction> {
-    prompt_preset_action(&[
-        ("y", t!("history-action-use-last"), PresetBuildAction::Build),
-        ("e", t!("history-action-edit-last"), PresetBuildAction::Edit),
-        ("r", t!("history-action-refill"), PresetBuildAction::Refill),
-        ("s", t!("preset-action-save-as"), PresetBuildAction::SaveAs),
-    ])
+    let actions = last_build_actions(true);
+    prompt_preset_action(&actions, Some("y"))
+}
+
+pub(crate) async fn select_last_build_action_for_plan(plan: &ParameterPlan) -> Option<PresetBuildAction> {
+    let allow_direct = !plan.has_blocking_issues();
+    let actions = last_build_actions(allow_direct);
+    let default_key = if plan.has_any_changes() { None } else { Some("y") };
+    prompt_preset_action(&actions, default_key)
 }
 
 pub(super) fn confirm_action(prompt_text: String) -> Option<bool> {
@@ -776,7 +827,10 @@ pub fn merge_preset_parameters(
     crate::jenkins::history::History::merge_parameters(&history_entry, current_parameters)
 }
 
-fn prompt_preset_action(actions: &[(&str, String, PresetBuildAction)]) -> Option<PresetBuildAction> {
+fn prompt_preset_action(
+    actions: &[(&str, String, PresetBuildAction)],
+    default_key: Option<&str>,
+) -> Option<PresetBuildAction> {
     println!();
     println!("{}:", t!("action-prompt"));
     for (key, label, _) in actions {
@@ -785,20 +839,33 @@ fn prompt_preset_action(actions: &[(&str, String, PresetBuildAction)]) -> Option
 
     loop {
         let input_hint = preset_action_input_hint(actions);
-        let default_key = "y";
+        let prompt_text = match default_key {
+            Some(default_key) => t!(
+                "action-input",
+                "keys" => input_hint.as_str(),
+                "default" => default_key
+            ),
+            None => t!("action-input-no-default", "keys" => input_hint.as_str()),
+        };
         let input = prompt::handle_input(prompt::with_prompt_kind(prompt::PromptKind::Input, || {
             dialoguer::Input::with_theme(&ColorfulTheme::default())
-                .with_prompt(t!("action-input", "keys" => input_hint.clone(), "default" => default_key.to_string()))
+                .with_prompt(prompt_text)
                 .allow_empty(true)
                 .interact_text()
         }))?;
 
-        let value = input.trim().to_lowercase();
-        let value = if value.is_empty() { "y" } else { value.as_str() };
-        if let Some((_, _, action)) = actions.iter().find(|(key, _, _)| *key == value) {
-            return Some(*action);
+        let trimmed = input.trim().to_lowercase();
+        let selected = if trimmed.is_empty() {
+            default_key
+        } else {
+            Some(trimmed.as_str())
+        };
+        if let Some(selected_key) = selected {
+            if let Some((_, _, action)) = actions.iter().find(|(key, _, _)| *key == selected_key) {
+                return Some(*action);
+            }
         }
-        println!("{}", t!("action-invalid", "keys" => input_hint).yellow());
+        println!("{}", t!("action-invalid", "keys" => input_hint.as_str()).yellow());
     }
 }
 

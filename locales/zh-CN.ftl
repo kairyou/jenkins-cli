@@ -47,6 +47,7 @@ write-default-config-failed = 无法写入默认配置文件
 
 action-prompt = 请选择
 action-input = 输入 {$keys} 后回车; 直接回车 = {$default}
+action-input-no-default = 输入 {$keys} 后回车
 action-back = 返回
 action-cancel = 取消
 action-invalid = 输入无效, 请输入 {$keys}
@@ -104,6 +105,7 @@ param-plan-removed = 已移除，未提交
 param-plan-not-sent = 未提交
 param-plan-not-sent-default = 未提交，使用 Jenkins 默认值
 confirm-empty-downgraded-param = 参数 {$name} 为空，确认提交空值？
+preset-all-removed-confirm = Jenkins 已移除全部已保存参数，是否仍以无参数触发构建？
 preset-manage-all-removed = 当前 Jenkins 未定义任何参数，已跳过编辑以避免清空原预设参数。
 update-history-failed = 更新历史记录失败: {$error}
 load-history-warning = 警告: 加载历史记录失败 ({$error}); 本次运行已禁用历史读写以保护原文件

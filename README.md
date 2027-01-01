@@ -112,6 +112,8 @@ Before prompting or triggering a build, the CLI strictly validates Jenkins job p
 
 When running non-interactively with `--preset`, the CLI checks saved preset values against current Jenkins parameter definitions. Invalid choice values, boolean values other than `true` or `false`, or a saved password parameter that Jenkins changed to a non-password parameter cause the command to exit with status 1 before submitting a build or updating history and preset usage; added or removed parameters emit a warning to stderr and proceed with merged parameters.
 
+In interactive mode, reusing a preset, last build parameters, or editing a preset previews the reconciled submission parameters against current Jenkins definitions (`+` added, `-` removed, `!` invalid, with passwords redacted on both sides and `<DEFAULT>` / no-default omissions marked). Non-blocking drift disables empty-Enter submission (explicit `y` still builds, and removing all saved parameters requires an explicit default-No confirmation); blocking drift disables direct build/save actions and requires explicit re-entry without prefilling downgraded passwords or fallback choices/booleans.
+
 ## Configuration
 
 Create a file named `.jenkins.toml` in your home directory with the following content:
