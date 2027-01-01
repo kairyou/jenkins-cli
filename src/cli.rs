@@ -16,14 +16,14 @@ use crate::{
     flow::{handle_back_and_route, RouteAction, StepTracker},
     interrupts::{exit_with_error, handle_ctrl_c, spawn_ctrl_c_key_listener, CtrlCPhase, CTRL_C},
     jenkins::{
-        self,
+        self, blocking_reason_message,
         client::{JenkinsClient, PollEndReason},
         history::{History, HistoryEntry},
         plan_parameters,
         presets::{
             self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetSnapshot, PresetStore, SaveFlowOutcome,
         },
-        ClientConfig, Event, ParameterBlockingIssue, ParameterBlockingReason,
+        ClientConfig, Event, ParameterBlockingIssue,
     },
     models::JenkinsConfig,
     prompt::{self, job_parameters::prompt_job_parameters},
@@ -212,14 +212,7 @@ fn is_queue_poll_cancellation(error: &anyhow::Error) -> bool {
 fn format_preset_drift_rejection(preset_name: &str, issues: &[ParameterBlockingIssue]) -> String {
     let details = issues
         .iter()
-        .map(|issue| {
-            let reason = match issue.reason {
-                ParameterBlockingReason::InvalidChoice => t!("preset-drift-reason-invalid-choice"),
-                ParameterBlockingReason::InvalidBoolean => t!("preset-drift-reason-invalid-boolean"),
-                ParameterBlockingReason::PasswordDowngraded => t!("preset-drift-reason-password-downgraded"),
-            };
-            format!("{} ({})", issue.name, reason)
-        })
+        .map(|issue| format!("{} ({})", issue.name, blocking_reason_message(issue.reason)))
         .collect::<Vec<_>>()
         .join(", ");
     t!(

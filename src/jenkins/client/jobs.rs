@@ -5,8 +5,10 @@ use std::collections::HashMap;
 
 use super::url::extract_queue_item_id;
 use super::{ActiveTarget, JenkinsClient};
-use crate::constants::{DEFAULT_PARAM_VALUE, JENKINS_AUTO_BUILD_TYPES, JENKINS_BUILDABLE_TYPES, JENKINS_FOLDER_TYPE};
-use crate::jenkins::parameters::{try_parse_job_parameters_from_json_api, try_parse_job_parameters_from_xml_bytes};
+use crate::constants::{JENKINS_AUTO_BUILD_TYPES, JENKINS_BUILDABLE_TYPES, JENKINS_FOLDER_TYPE};
+use crate::jenkins::parameters::{
+    is_submitted_param_value, try_parse_job_parameters_from_json_api, try_parse_job_parameters_from_xml_bytes,
+};
 use crate::jenkins::{JenkinsJob, JenkinsJobParameter, JenkinsResponse, ParamInfo};
 use crate::utils::format_url;
 
@@ -137,7 +139,7 @@ impl JenkinsClient {
         // Triggering with format!("{}/build?delay=0sec", job_url) doesn't use a queue
         let params: HashMap<String, String> = parameters
             .into_iter()
-            .filter(|(_, v)| v.value != DEFAULT_PARAM_VALUE)
+            .filter(|(_, v)| is_submitted_param_value(&v.value))
             .map(|(k, v)| (k, v.value))
             .collect();
 

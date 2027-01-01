@@ -11,8 +11,11 @@ mod parameters;
 pub mod presets;
 
 pub use client::ClientConfig;
+pub(crate) use parameters::{
+    blocking_reason_message, is_submitted_param_value, plan_parameters, ParamPromptMode, ParameterBlockingIssue,
+    ParameterPlan,
+};
 pub use parameters::{parse_job_parameters_from_json, parse_job_parameters_from_xml};
-pub(crate) use parameters::{plan_parameters, ParameterBlockingIssue, ParameterBlockingReason};
 
 #[derive(Debug)]
 #[doc(hidden)]
