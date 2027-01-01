@@ -274,50 +274,9 @@ impl History {
         history_item: &HistoryEntry,
         current_parameters: &[JenkinsJobParameter],
     ) -> HashMap<String, ParamInfo> {
-        let current_param_names: HashSet<String> = current_parameters.iter().map(|param| param.name.clone()).collect();
-
-        // merge history parameters with latest config
-        let mut merged_params = history_item.params.clone().unwrap_or_default();
-
-        // remove parameters that no longer exist
-        merged_params.retain(|key, _| current_param_names.contains(key));
-
-        // add new parameters (use default value)
-        for param in current_parameters {
-            if let Some(param_info) = merged_params.get_mut(&param.name) {
-                if let Some(param_type) = &param.param_type {
-                    param_info.r#type = param_type.clone();
-                }
-            }
-            if !merged_params.contains_key(&param.name) {
-                if let Some(default_value) = &param.default_value {
-                    merged_params.insert(
-                        param.name.clone(),
-                        ParamInfo {
-                            value: default_value.clone(),
-                            r#type: param.param_type.clone().unwrap_or(ParamType::String),
-                        },
-                    );
-                }
-            }
-        }
-
-        // fix invalid choice values
-        for param in current_parameters {
-            if let Some(choices) = &param.choices {
-                if let Some(param_info) = merged_params.get_mut(&param.name) {
-                    if param_info.r#type == ParamType::Choice && !choices.contains(&param_info.value) {
-                        // if history value is no longer valid, use default value or first option
-                        param_info.value = param
-                            .default_value
-                            .clone()
-                            .unwrap_or_else(|| choices.first().map_or(String::new(), |c| c.clone()));
-                    }
-                }
-            }
-        }
-
-        merged_params
+        let empty = HashMap::new();
+        let saved = history_item.params.as_ref().unwrap_or(&empty);
+        crate::jenkins::merge_parameters(saved, current_parameters)
     }
 
     /// Apply previous parameter values as defaults to the latest Jenkins parameter definitions.
