@@ -19,10 +19,11 @@ use crate::{
         self,
         client::{JenkinsClient, PollEndReason},
         history::{History, HistoryEntry},
+        plan_parameters,
         presets::{
             self, JobPresetIdentity, ParameterSource, PresetBuildAction, PresetSnapshot, PresetStore, SaveFlowOutcome,
         },
-        ClientConfig, Event,
+        ClientConfig, Event, ParameterBlockingIssue, ParameterBlockingReason,
     },
     models::JenkinsConfig,
     prompt::{self, job_parameters::prompt_job_parameters},
@@ -205,6 +206,44 @@ fn is_queue_poll_cancellation(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<PollEndReason>(),
         Some(PollEndReason::CancelledByUser | PollEndReason::QueueItemCancelled)
+    )
+}
+
+fn format_preset_drift_rejection(preset_name: &str, issues: &[ParameterBlockingIssue]) -> String {
+    let details = issues
+        .iter()
+        .map(|issue| {
+            let reason = match issue.reason {
+                ParameterBlockingReason::InvalidChoice => t!("preset-drift-reason-invalid-choice"),
+                ParameterBlockingReason::InvalidBoolean => t!("preset-drift-reason-invalid-boolean"),
+                ParameterBlockingReason::PasswordDowngraded => t!("preset-drift-reason-password-downgraded"),
+            };
+            format!("{} ({})", issue.name, reason)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    t!(
+        "preset-drift-blocked",
+        "name" => preset_name,
+        "details" => details.as_str()
+    )
+}
+
+fn format_preset_drift_warning(preset_name: &str, added: &[String], removed: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !added.is_empty() {
+        let names = added.join(", ");
+        parts.push(t!("preset-drift-added", "names" => names.as_str()));
+    }
+    if !removed.is_empty() {
+        let names = removed.join(", ");
+        parts.push(t!("preset-drift-removed", "names" => names.as_str()));
+    }
+    let details = parts.join("; ");
+    t!(
+        "preset-drift-warning",
+        "name" => preset_name,
+        "details" => details.as_str()
     )
 }
 
@@ -666,10 +705,17 @@ async fn menu(
                 match parameter_source {
                     ParameterSource::Preset(preset) => {
                         let base_snapshot = PresetSnapshot::from_preset(&preset_identity, &preset);
-                        break (
-                            presets::merge_preset_parameters(&preset, &current_parameters),
-                            Some(base_snapshot),
-                        );
+                        let plan = plan_parameters(&preset.params, &current_parameters);
+                        if plan.has_blocking_issues() {
+                            exit_with_error(format_preset_drift_rejection(&preset.name, &plan.blocking_issues));
+                        }
+                        if plan.has_non_blocking_changes() {
+                            eprintln!(
+                                "{}",
+                                format_preset_drift_warning(&preset.name, &plan.added, &plan.removed).yellow()
+                            );
+                        }
+                        break (plan.merged_params, Some(base_snapshot));
                     }
                     ParameterSource::ManagePresets => unreachable!("--preset always resolves to a preset source"),
                     _ => unreachable!("--preset always resolves to a preset source"),

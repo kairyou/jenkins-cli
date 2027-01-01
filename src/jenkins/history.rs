@@ -276,7 +276,7 @@ impl History {
     ) -> HashMap<String, ParamInfo> {
         let empty = HashMap::new();
         let saved = history_item.params.as_ref().unwrap_or(&empty);
-        crate::jenkins::merge_parameters(saved, current_parameters)
+        crate::jenkins::plan_parameters(saved, current_parameters).merged_params
     }
 
     /// Apply previous parameter values as defaults to the latest Jenkins parameter definitions.

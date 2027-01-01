@@ -109,6 +109,8 @@ jenkins -U http://jenkins.example.com:8081/job/My-Job/ --preset your-preset-name
 
 在参数交互或触发构建前，CLI 会严格校验从 `/config.xml`（仅在 HTTP 403 时回退 `/api/json`）读取的 Job 参数元数据；若遇到损坏的 XML/JSON、HTML 登录页或无效参数定义，会直接中止而不触发构建，也不覆盖已有历史记录与预设。
 
+使用 `--preset` 非交互触发时，CLI 会按当前 Jenkins 参数定义校验已保存预设：若已保存的选项值失效、布尔值不是 `true` 或 `false`，或原密码参数在 Jenkins 端变为普通参数，命令会在触发构建及更新历史记录/预设使用时间前以退出码 1 报错退出；若仅新增或移除参数，则向 stderr 输出告警并按合并结果继续发布。
+
 ## 配置
 
 在`$HOME`目录下创建一个名为`.jenkins.toml`的文件，内容如下：

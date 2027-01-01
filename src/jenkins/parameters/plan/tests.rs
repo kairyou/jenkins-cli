@@ -19,6 +19,105 @@ fn def(name: &str, param_type: ParamType, default_value: Option<&str>) -> Jenkin
     }
 }
 
+fn choice_def(name: &str, choices: &[&str], default_value: Option<&str>) -> JenkinsJobParameter {
+    JenkinsJobParameter {
+        name: name.to_string(),
+        param_type: Some(ParamType::Choice),
+        choices: Some(choices.iter().map(|c| (*c).to_string()).collect()),
+        default_value: default_value.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn matching_v2_preset_with_choice_boolean_and_default_password_has_no_drift() {
+    let saved = HashMap::from([
+        ("BRANCH".to_string(), info("release/1.0", ParamType::String)),
+        ("ENV".to_string(), info("prod", ParamType::String)),
+        ("DRY_RUN".to_string(), info("false", ParamType::String)),
+        ("NOTES".to_string(), info("line1\nline2", ParamType::String)),
+        ("API_SECRET".to_string(), info(DEFAULT_PARAM_VALUE, ParamType::Password)),
+    ]);
+    let current = vec![
+        def("BRANCH", ParamType::String, Some("main")),
+        choice_def("ENV", &["dev", "prod"], None),
+        def("DRY_RUN", ParamType::Boolean, Some("true")),
+        def("NOTES", ParamType::Text, None),
+        def("API_SECRET", ParamType::Password, Some(DEFAULT_PARAM_VALUE)),
+    ];
+
+    let plan = plan_parameters(&saved, &current);
+    assert!(!plan.has_blocking_issues());
+    assert!(!plan.has_non_blocking_changes());
+    assert_eq!(plan.merged_params["ENV"], info("prod", ParamType::Choice));
+    assert_eq!(plan.merged_params["DRY_RUN"], info("false", ParamType::Boolean));
+    assert_eq!(plan.merged_params["NOTES"], info("line1\nline2", ParamType::Text));
+    assert_eq!(
+        plan.merged_params["API_SECRET"],
+        info(DEFAULT_PARAM_VALUE, ParamType::Password)
+    );
+}
+
+#[test]
+fn detects_invalid_choice_invalid_boolean_and_password_downgrade() {
+    let saved = HashMap::from([
+        ("ENV".to_string(), info("staging", ParamType::String)),
+        ("DRY_RUN".to_string(), info("TRUE", ParamType::String)),
+        ("SECRET_STR".to_string(), info("my-secret", ParamType::Password)),
+        ("SECRET_DEF".to_string(), info(DEFAULT_PARAM_VALUE, ParamType::Password)),
+        ("SECRET_CHOICE".to_string(), info("dev", ParamType::Password)),
+    ]);
+    let current = vec![
+        choice_def("ENV", &["dev", "prod"], Some("prod")),
+        def("DRY_RUN", ParamType::Boolean, Some("false")),
+        def("SECRET_STR", ParamType::String, Some("fallback")),
+        def("SECRET_DEF", ParamType::String, None),
+        choice_def("SECRET_CHOICE", &["prod"], None),
+    ];
+
+    let plan = plan_parameters(&saved, &current);
+    assert!(plan.has_blocking_issues());
+    assert_eq!(
+        plan.blocking_issues,
+        vec![
+            ParameterBlockingIssue {
+                name: "ENV".to_string(),
+                reason: ParameterBlockingReason::InvalidChoice,
+            },
+            ParameterBlockingIssue {
+                name: "DRY_RUN".to_string(),
+                reason: ParameterBlockingReason::InvalidBoolean,
+            },
+            ParameterBlockingIssue {
+                name: "SECRET_STR".to_string(),
+                reason: ParameterBlockingReason::PasswordDowngraded,
+            },
+            ParameterBlockingIssue {
+                name: "SECRET_DEF".to_string(),
+                reason: ParameterBlockingReason::PasswordDowngraded,
+            },
+            ParameterBlockingIssue {
+                name: "SECRET_CHOICE".to_string(),
+                reason: ParameterBlockingReason::PasswordDowngraded,
+            },
+        ]
+    );
+    // Legacy fallback in `merged_params` stays intact for public API and interactive editing.
+    assert_eq!(plan.merged_params["ENV"], info("prod", ParamType::Choice));
+    assert_eq!(plan.merged_params["SECRET_CHOICE"], info("prod", ParamType::Choice));
+}
+
+#[test]
+fn non_password_promoted_to_password_refreshes_type_without_blocking() {
+    let saved = HashMap::from([("TOKEN".to_string(), info("plain-val", ParamType::String))]);
+    let current = vec![def("TOKEN", ParamType::Password, Some(DEFAULT_PARAM_VALUE))];
+
+    let plan = plan_parameters(&saved, &current);
+    assert!(!plan.has_blocking_issues());
+    assert!(!plan.has_non_blocking_changes());
+    assert_eq!(plan.merged_params["TOKEN"], info("plain-val", ParamType::Password));
+}
+
 #[test]
 fn added_removed_and_duplicate_definitions_preserve_public_merge_semantics() {
     let saved = HashMap::from([
@@ -34,13 +133,23 @@ fn added_removed_and_duplicate_definitions_preserve_public_merge_semantics() {
         def("NEW_SECRET", ParamType::Password, Some(DEFAULT_PARAM_VALUE)),
     ];
 
-    let merged = merge_parameters(&saved, &current);
-    assert_eq!(merged["BRANCH"], info("release/2.0", ParamType::String));
-    assert_eq!(merged["REGION"], info("us-east", ParamType::String));
-    assert_eq!(merged["OPTIONAL_NOTE"], info("late-default", ParamType::Text));
-    assert_eq!(merged["NEW_SECRET"], info(DEFAULT_PARAM_VALUE, ParamType::Password));
-    assert!(!merged.contains_key("A_OLD"));
-    assert!(!merged.contains_key("Z_OLD"));
+    let plan = plan_parameters(&saved, &current);
+    assert!(!plan.has_blocking_issues());
+    assert!(plan.has_non_blocking_changes());
+    assert_eq!(plan.added, vec!["REGION", "OPTIONAL_NOTE", "NEW_SECRET"]);
+    assert_eq!(plan.removed, vec!["A_OLD", "Z_OLD"]);
+    assert_eq!(plan.merged_params["BRANCH"], info("release/2.0", ParamType::String));
+    assert_eq!(plan.merged_params["REGION"], info("us-east", ParamType::String));
+    assert_eq!(
+        plan.merged_params["OPTIONAL_NOTE"],
+        info("late-default", ParamType::Text)
+    );
+    assert_eq!(
+        plan.merged_params["NEW_SECRET"],
+        info(DEFAULT_PARAM_VALUE, ParamType::Password)
+    );
+    assert!(!plan.merged_params.contains_key("A_OLD"));
+    assert!(!plan.merged_params.contains_key("Z_OLD"));
 
     let history_entry = HistoryEntry {
         params: Some(saved.clone()),
@@ -51,6 +160,6 @@ fn added_removed_and_duplicate_definitions_preserve_public_merge_semantics() {
         params: saved,
         ..Default::default()
     };
-    assert_eq!(History::merge_parameters(&history_entry, &current), merged);
-    assert_eq!(merge_preset_parameters(&preset, &current), merged);
+    assert_eq!(History::merge_parameters(&history_entry, &current), plan.merged_params);
+    assert_eq!(merge_preset_parameters(&preset, &current), plan.merged_params);
 }
