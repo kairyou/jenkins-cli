@@ -26,7 +26,10 @@ use crate::{
         ClientConfig, Event, ParameterBlockingIssue,
     },
     models::JenkinsConfig,
-    prompt::{self, job_parameters::prompt_job_parameters},
+    prompt::{
+        self,
+        job_parameters::{prompt_job_parameters, prompt_job_parameters_for_plan},
+    },
     update::{check_update, notify_if_update_available, precheck_update_status},
     utils::{clear_screen, current_timestamp, format_url, prepare_terminal_for_exit, sanitize_url_for_display},
 };
@@ -266,25 +269,39 @@ async fn resolve_user_parameters(
         ParameterSource::Preset(preset) => {
             // Capture raw preset snapshot before merging with Jenkins parameter definitions.
             let base_snapshot = PresetSnapshot::from_preset(identity, &preset);
+            let plan = plan_parameters(&preset.params, &current_parameters);
+            let prompt_modes = plan.prompt_modes();
+            if plan.all_saved_removed(&current_parameters) {
+                println!("{}: {}", t!("parameter-preset").bold(), preset.name.bold().green());
+                println!();
+                presets::print_parameter_plan(&preset.params, &current_parameters, &plan);
+                if presets::confirm_build_without_removed_params() {
+                    return ParameterResolution::Selected((HashMap::new(), Some(base_snapshot)));
+                }
+                return ParameterResolution::Back;
+            }
             loop {
-                let Some(action) = presets::select_preset_action(&preset).await else {
+                let Some(action) = presets::select_preset_action_for_plan(&preset, &current_parameters, &plan).await
+                else {
                     return ParameterResolution::Back;
                 };
                 match action {
                     PresetBuildAction::Build => {
-                        let params = presets::merge_preset_parameters(&preset, &current_parameters);
-                        return ParameterResolution::Selected((params, Some(base_snapshot)));
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
+                        return ParameterResolution::Selected((plan.merged_params.clone(), Some(base_snapshot)));
                     }
                     PresetBuildAction::Edit => {
-                        let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                        let parameter_definitions = plan.editor_definitions(&current_parameters);
+                        let Some(params) = prompt_job_parameters_for_plan(parameter_definitions, &prompt_modes) else {
                             continue;
                         };
                         return ParameterResolution::Selected((params, None));
                     }
                     PresetBuildAction::EditAndUpdate => {
-                        let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                        let parameter_definitions = plan.editor_definitions(&current_parameters);
+                        let Some(params) = prompt_job_parameters_for_plan(parameter_definitions, &prompt_modes) else {
                             continue;
                         };
                         if let Some(result) = handle_preset_save_action(
@@ -301,8 +318,8 @@ async fn resolve_user_parameters(
                         return ParameterResolution::Back;
                     }
                     PresetBuildAction::EditAndSaveAs => {
-                        let parameter_definitions = presets::apply_preset_defaults(&preset, current_parameters.clone());
-                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                        let parameter_definitions = plan.editor_definitions(&current_parameters);
+                        let Some(params) = prompt_job_parameters_for_plan(parameter_definitions, &prompt_modes) else {
                             continue;
                         };
                         if let Some(result) = handle_preset_save_action(
@@ -319,7 +336,8 @@ async fn resolve_user_parameters(
                         return ParameterResolution::Back;
                     }
                     PresetBuildAction::Refill => {
-                        let Some(params) = prompt_job_parameters(current_parameters.clone()) else {
+                        let Some(params) = prompt_job_parameters_for_plan(current_parameters.clone(), &prompt_modes)
+                        else {
                             continue;
                         };
                         let Some(post_action) = presets::select_after_edit_action().await else {
@@ -332,12 +350,14 @@ async fn resolve_user_parameters(
                         }
                     }
                     PresetBuildAction::Update => {
-                        let params = presets::merge_preset_parameters(&preset, &current_parameters);
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
                         if let Some(result) = handle_preset_save_action(
                             presets,
                             identity,
                             Some(&base_snapshot),
-                            params,
+                            plan.merged_params.clone(),
                             PresetBuildAction::Update,
                         )
                         .await
@@ -347,12 +367,14 @@ async fn resolve_user_parameters(
                         return ParameterResolution::Back;
                     }
                     PresetBuildAction::SaveAs => {
-                        let params = presets::merge_preset_parameters(&preset, &current_parameters);
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
                         if let Some(result) = handle_preset_save_action(
                             presets,
                             identity,
                             Some(&base_snapshot),
-                            params,
+                            plan.merged_params.clone(),
                             PresetBuildAction::SaveAs,
                         )
                         .await
@@ -368,41 +390,50 @@ async fn resolve_user_parameters(
             let Some(history_item) = history_item else {
                 return ParameterResolution::Back;
             };
-            let has_action_menu = history_item.params.is_some();
+            let Some(saved_params) = history_item.params.as_ref() else {
+                let Some(params) = prompt_job_parameters(current_parameters) else {
+                    return ParameterResolution::Back;
+                };
+                let Some(post_action) = presets::select_after_edit_action().await else {
+                    return ParameterResolution::Back;
+                };
+                return match handle_preset_save_action(presets, identity, None, params, post_action).await {
+                    Some(result) => ParameterResolution::Selected(result),
+                    None => ParameterResolution::Back,
+                };
+            };
+
+            let plan = plan_parameters(saved_params, &current_parameters);
+            let prompt_modes = plan.prompt_modes();
+            if plan.all_saved_removed(&current_parameters) {
+                println!("{}:", t!("last-build-params").bold());
+                presets::print_parameter_plan(saved_params, &current_parameters, &plan);
+                if presets::confirm_build_without_removed_params() {
+                    return ParameterResolution::Selected((HashMap::new(), None));
+                }
+                return ParameterResolution::Back;
+            }
             loop {
-                let action = match history_item.params.as_ref() {
-                    Some(params) => {
-                        println!("{}:", t!("last-build-params").bold());
-                        presets::print_params(params);
-                        let Some(action) = presets::select_last_build_action().await else {
-                            return ParameterResolution::Back;
-                        };
-                        action
-                    }
-                    None => PresetBuildAction::Edit,
+                println!("{}:", t!("last-build-params").bold());
+                presets::print_parameter_plan(saved_params, &current_parameters, &plan);
+                let Some(action) = presets::select_last_build_action_for_plan(&plan).await else {
+                    return ParameterResolution::Back;
                 };
 
                 match action {
                     PresetBuildAction::Build => {
-                        return ParameterResolution::Selected((
-                            History::merge_parameters(history_item, &current_parameters),
-                            None,
-                        ));
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
+                        return ParameterResolution::Selected((plan.merged_params.clone(), None));
                     }
                     PresetBuildAction::Edit => {
-                        let parameter_definitions =
-                            History::apply_history_defaults(history_item, current_parameters.clone());
-                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
-                            if has_action_menu {
-                                continue;
-                            }
-                            return ParameterResolution::Back;
+                        let parameter_definitions = plan.editor_definitions(&current_parameters);
+                        let Some(params) = prompt_job_parameters_for_plan(parameter_definitions, &prompt_modes) else {
+                            continue;
                         };
                         let Some(post_action) = presets::select_after_edit_action().await else {
-                            if has_action_menu {
-                                continue;
-                            }
-                            return ParameterResolution::Back;
+                            continue;
                         };
                         if let Some(result) =
                             handle_preset_save_action(presets, identity, None, params, post_action).await
@@ -411,15 +442,14 @@ async fn resolve_user_parameters(
                         }
                     }
                     PresetBuildAction::EditAndUpdate => {
-                        return ParameterResolution::Selected((
-                            History::merge_parameters(history_item, &current_parameters),
-                            None,
-                        ));
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
+                        return ParameterResolution::Selected((plan.merged_params.clone(), None));
                     }
                     PresetBuildAction::EditAndSaveAs => {
-                        let parameter_definitions =
-                            History::apply_history_defaults(history_item, current_parameters.clone());
-                        let Some(params) = prompt_job_parameters(parameter_definitions) else {
+                        let parameter_definitions = plan.editor_definitions(&current_parameters);
+                        let Some(params) = prompt_job_parameters_for_plan(parameter_definitions, &prompt_modes) else {
                             continue;
                         };
                         if let Some(result) =
@@ -429,15 +459,26 @@ async fn resolve_user_parameters(
                         }
                     }
                     PresetBuildAction::SaveAs => {
-                        let params = History::merge_parameters(history_item, &current_parameters);
-                        if let Some(result) =
-                            handle_preset_save_action(presets, identity, None, params, PresetBuildAction::SaveAs).await
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
+                        if let Some(result) = handle_preset_save_action(
+                            presets,
+                            identity,
+                            None,
+                            plan.merged_params.clone(),
+                            PresetBuildAction::SaveAs,
+                        )
+                        .await
                         {
                             return ParameterResolution::Selected(result);
                         }
                     }
                     PresetBuildAction::Refill => {
-                        let Some(params) = prompt_job_parameters(current_parameters.clone()) else {
+                        // Refill starts from current Jenkins definitions (never reusing history values)
+                        // while preserving explicit-selection safety for any blocking parameters.
+                        let Some(params) = prompt_job_parameters_for_plan(current_parameters.clone(), &prompt_modes)
+                        else {
                             continue;
                         };
                         let Some(post_action) = presets::select_after_edit_action().await else {
@@ -450,10 +491,10 @@ async fn resolve_user_parameters(
                         }
                     }
                     PresetBuildAction::Update => {
-                        return ParameterResolution::Selected((
-                            History::merge_parameters(history_item, &current_parameters),
-                            None,
-                        ));
+                        if plan.has_blocking_issues() {
+                            continue;
+                        }
+                        return ParameterResolution::Selected((plan.merged_params.clone(), None));
                     }
                 }
             }
