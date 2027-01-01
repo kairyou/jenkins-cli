@@ -110,6 +110,8 @@ For troubleshooting, set `JENKINS_DEBUG=1` or `JENKINS_DEBUG=true` (`0`, `false`
 
 Before prompting or triggering a build, the CLI strictly validates Jenkins job parameter metadata from `/config.xml` (falling back to `/api/json` only on HTTP 403). Malformed XML/JSON, HTML login pages, or corrupted parameter definitions abort before submitting a build or overwriting saved history and presets.
 
+When running non-interactively with `--preset`, the CLI checks saved preset values against current Jenkins parameter definitions. Invalid choice values, boolean values other than `true` or `false`, or a saved password parameter that Jenkins changed to a non-password parameter cause the command to exit with status 1 before submitting a build or updating history and preset usage; added or removed parameters emit a warning to stderr and proceed with merged parameters.
+
 ## Configuration
 
 Create a file named `.jenkins.toml` in your home directory with the following content:
