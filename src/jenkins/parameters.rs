@@ -1,4 +1,5 @@
 mod json;
+mod plan;
 mod xml;
 
 #[cfg(test)]
@@ -12,6 +13,7 @@ use crate::constants::{ParamType, DEFAULT_PARAM_VALUE};
 use crate::jenkins::JenkinsJobParameter;
 
 pub(crate) use json::{try_parse_job_parameters_from_json, try_parse_job_parameters_from_json_api};
+pub(crate) use plan::merge_parameters;
 pub(crate) use xml::{try_parse_job_parameters_from_xml, try_parse_job_parameters_from_xml_bytes};
 
 static PARAMETER_DEFINITIONS: Lazy<HashMap<&'static [u8], ParamType>> = Lazy::new(|| {

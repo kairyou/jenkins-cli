@@ -11,6 +11,7 @@ mod parameters;
 pub mod presets;
 
 pub use client::ClientConfig;
+pub(crate) use parameters::merge_parameters;
 pub use parameters::{parse_job_parameters_from_json, parse_job_parameters_from_xml};
 
 #[derive(Debug)]
