@@ -13,7 +13,10 @@ use crate::constants::{ParamType, DEFAULT_PARAM_VALUE};
 use crate::jenkins::JenkinsJobParameter;
 
 pub(crate) use json::{try_parse_job_parameters_from_json, try_parse_job_parameters_from_json_api};
-pub(crate) use plan::{plan_parameters, ParameterBlockingIssue, ParameterBlockingReason};
+pub(crate) use plan::{
+    blocking_reason_message, is_submitted_param_value, plan_parameters, ParamPromptMode, ParameterBlockingIssue,
+    ParameterPlan,
+};
 pub(crate) use xml::{try_parse_job_parameters_from_xml, try_parse_job_parameters_from_xml_bytes};
 
 static PARAMETER_DEFINITIONS: Lazy<HashMap<&'static [u8], ParamType>> = Lazy::new(|| {

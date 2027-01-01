@@ -1,5 +1,6 @@
 mod interactive_save;
 mod persistence;
+mod preview;
 
 use anyhow::Result;
 use colored::Colorize;
@@ -10,14 +11,18 @@ use std::path::PathBuf;
 
 use crate::constants::{ParamType, MASKED_PASSWORD};
 use crate::i18n::macros::t;
-use crate::jenkins::{JenkinsJobParameter, ParamInfo};
-use crate::prompt::{self, job_parameters::prompt_job_parameters};
+use crate::jenkins::{plan_parameters, JenkinsJobParameter, ParamInfo};
+use crate::prompt::{
+    self,
+    job_parameters::{prompt_job_parameters, prompt_job_parameters_for_plan},
+};
 use crate::utils;
 
 pub(crate) use interactive_save::{save_preset_as_new_interactive, save_preset_update_interactive};
 pub(crate) use persistence::{
     PresetCreateOutcome, PresetDeleteOutcome, PresetRenameOutcome, PresetSnapshot, PresetUpdateOutcome,
 };
+pub(crate) use preview::print_parameter_plan;
 
 pub const PRESETS_FILE: &str = "presets.toml";
 const CURRENT_PRESETS_VERSION: u32 = 2;
@@ -599,11 +604,18 @@ async fn edit_preset(
     base_snapshot: &PresetSnapshot,
     current_parameters: &[JenkinsJobParameter],
 ) -> Option<()> {
+    let plan = plan_parameters(&preset.params, current_parameters);
     println!("{}: {}", t!("parameter-preset").bold(), preset.name.bold().green());
     println!();
-    print_params(&preset.params);
-    let definitions = apply_preset_defaults(preset, current_parameters.to_vec());
-    let params = prompt_job_parameters(definitions)?;
+    print_parameter_plan(&preset.params, current_parameters, &plan);
+    if plan.all_saved_removed(current_parameters) {
+        println!("{}", t!("preset-manage-all-removed").yellow());
+        return None;
+    }
+
+    let definitions = plan.editor_definitions(current_parameters);
+    let prompt_modes = plan.prompt_modes();
+    let params = prompt_job_parameters_for_plan(definitions, &prompt_modes)?;
 
     match select_preset_edit_save_action()? {
         PresetEditSaveAction::Update => {

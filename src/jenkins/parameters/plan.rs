@@ -1,12 +1,22 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::constants::ParamType;
+use crate::constants::{ParamType, DEFAULT_PARAM_VALUE};
+use crate::i18n::macros::t;
 use crate::jenkins::{JenkinsJobParameter, ParamInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParameterBlockingReason {
     InvalidChoice,
     InvalidBoolean,
+    PasswordDowngraded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParamPromptMode {
+    /// Invalid choice or boolean: omit `.default(...)` on Choice/Boolean/Branch selectors.
+    RequireExplicitSelection,
+    /// Password downgraded to non-password: never prefill old secret, omit selector defaults,
+    /// and require explicit confirmation before submitting an empty String/Text value.
     PasswordDowngraded,
 }
 
@@ -31,6 +41,63 @@ impl ParameterPlan {
 
     pub(crate) fn has_non_blocking_changes(&self) -> bool {
         !self.added.is_empty() || !self.removed.is_empty()
+    }
+
+    pub(crate) fn has_any_changes(&self) -> bool {
+        self.has_blocking_issues() || self.has_non_blocking_changes()
+    }
+
+    pub(crate) fn all_saved_removed(&self, current_parameters: &[JenkinsJobParameter]) -> bool {
+        current_parameters.is_empty() && !self.removed.is_empty()
+    }
+
+    pub(crate) fn prompt_modes(&self) -> HashMap<String, ParamPromptMode> {
+        self.blocking_issues
+            .iter()
+            .map(|issue| {
+                let mode = match issue.reason {
+                    ParameterBlockingReason::PasswordDowngraded => ParamPromptMode::PasswordDowngraded,
+                    ParameterBlockingReason::InvalidChoice | ParameterBlockingReason::InvalidBoolean => {
+                        ParamPromptMode::RequireExplicitSelection
+                    }
+                };
+                (issue.name.clone(), mode)
+            })
+            .collect()
+    }
+
+    /// Build safe editor definitions for `e`/`u`/`s` and management editing.
+    ///
+    /// Blocking parameters clear `default_value` so downgraded passwords are never prefilled into
+    /// non-password prompts and invalid choices/booleans cannot silently reuse fallbacks.
+    pub(crate) fn editor_definitions(&self, current_parameters: &[JenkinsJobParameter]) -> Vec<JenkinsJobParameter> {
+        let blocking_names: HashSet<&str> = self.blocking_issues.iter().map(|issue| issue.name.as_str()).collect();
+        let mut defs = current_parameters.to_vec();
+
+        for param in &mut defs {
+            if blocking_names.contains(param.name.as_str()) {
+                param.default_value = None;
+            } else if let Some(merged_info) = self.merged_params.get(&param.name) {
+                param.default_value = Some(merged_info.value.clone());
+            }
+        }
+
+        defs
+    }
+}
+
+/// Returns whether a merged parameter value is actually sent in the Jenkins build form.
+///
+/// `DEFAULT_PARAM_VALUE` (`<DEFAULT>`) is omitted so Jenkins keeps its configured default secret.
+pub(crate) fn is_submitted_param_value(value: &str) -> bool {
+    value != DEFAULT_PARAM_VALUE
+}
+
+pub(crate) fn blocking_reason_message(reason: ParameterBlockingReason) -> String {
+    match reason {
+        ParameterBlockingReason::InvalidChoice => t!("preset-drift-reason-invalid-choice"),
+        ParameterBlockingReason::InvalidBoolean => t!("preset-drift-reason-invalid-boolean"),
+        ParameterBlockingReason::PasswordDowngraded => t!("preset-drift-reason-password-downgraded"),
     }
 }
 
